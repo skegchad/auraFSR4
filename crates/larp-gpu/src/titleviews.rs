@@ -74,6 +74,9 @@ pub(crate) fn aliases_of_range(
     fewer_than: usize,
     mut each: impl FnMut(usize),
 ) {
+    if len == 0 {
+        return;
+    }
     let v = views();
     let first = at / ALIAS_BLOCK;
     let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);

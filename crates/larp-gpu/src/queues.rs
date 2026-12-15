@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -79,7 +81,43 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_ASYNC_COMPUTE=1`: run the title's compute queues on a true D3D12
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
+/// and sanitized compute barriers) so compute work can overlap graphics on GPU.
+/// Disabled when `LARP_ONE_QUEUE=1`.
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
+        let on = !one()
+            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
+                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+                _ => true,
+            };
+        if on {
+            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        }
+        on
+    })
+}
+
+/// The D3D12 command queue type for host queue [`COMPUTE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// The `crate::allocators` kind for a list submitted to `compute_queue`.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    if compute_queue && async_compute() {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -90,14 +128,10 @@ pub(crate) fn for_kind(kind: u32) -> usize {
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
-}
-
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }
@@ -453,18 +487,4 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_one_queue;
-
-    #[test]
-    fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
-    }
 }

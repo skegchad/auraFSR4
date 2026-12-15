@@ -210,7 +210,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+fn better() -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -226,11 +226,13 @@ fn better() -> Option<u64> {
         .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let preferred = if under & fast != 0 { under & fast } else { fast };
+    // A second equal-class cache domain is not an efficiency core.
+    Some((preferred, fast))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
     Title,
@@ -241,7 +243,15 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
+        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+            Ok("title") => Mode::Title,
+            Ok("free") => Mode::Free,
+            Ok("fast") | Err(_) => Mode::Fast,
+            Ok(other) => {
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                Mode::Fast
+            }
+        };
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -249,24 +259,78 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
-fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
-        Some("title") => Mode::Title,
-        Some("free") => Mode::Free,
-        _ => Mode::Fast,
-    }
-}
-
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if let Some(mask) = bound_to() {
+        larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
+        if background_ecores_mask().is_some() {
+            larp_gpu::on_background_thread(bind_background_ecores);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+}
+
+static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
+fn spare_cores(allowed: u64, fast: u64) -> u64 {
+    let slow = allowed & !fast;
+    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
+}
+
+fn background_ecores_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_BG_ECORES").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
+}
+
+fn background_ecores_mask() -> Option<usize> {
+    if !background_ecores_enabled() {
+        return None;
+    }
+    let bg = BACKGROUND_MASK.load(Relaxed);
+    if bg.count_ones() >= 4 {
+        Some(bg as usize)
+    } else {
+        None
+    }
+}
+
+/// Number of background E-cores available for offload (0 when disabled or non-hybrid).
+pub(crate) fn background_ecores_count() -> usize {
+    background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+}
+
+/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
+/// thread onto non-frame E-cores so background decompression/compiles never preempt
+/// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
+pub(crate) fn bind_background_ecores(ecores_only: bool) {
+    let Some(bg_mask) = background_ecores_mask() else { return };
+    // Restore the worker's original affinity on bulk loads. Its inherited
+    // mask may be narrower than the process-wide mask.
+    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    let previous = OLD.get();
+    if ecores_only == (previous != 0) { return; }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    if old == 0 {
+        tracing::debug!("thread placement: background affinity request declined");
+        return;
+    }
+    OLD.set(if ecores_only { old } else { 0 });
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ecores_only && !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            ecores = listed(bg_mask as u64),
+            count = bg_mask.count_ones(),
+            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+        );
     }
 }
 
@@ -287,7 +351,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some((better, fast)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -300,12 +364,12 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+        background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
 }
@@ -342,13 +406,65 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run and sets the console's floating-point mode. Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
 }
 
-/// [`title_thread`] for a thread of the layer's that does a frame's work
-/// (`larp_gpu::on_frame_thread`).
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables the console's denormal handling to avoid slow subnormal arithmetic
+/// in the title's mixer and the XMA decoder.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
+}
+
+/// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
@@ -387,16 +503,27 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
-    }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine with this signature.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    let bind_before_start = bound_to().is_some();
+    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
+    let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
-        return thread;
-    }
-    bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        if let Some(wrapped) = wrapped {
+            // SAFETY: Windows did not create a thread to take ownership.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+    } else if bind_before_start {
+        bind(thread, Side::Title);
+        if flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        }
     }
     thread
 }
@@ -533,6 +660,69 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+/// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
+/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+fn title_priority_max() -> Option<i32> {
+    static MAX: OnceLock<Option<i32>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_TITLE_PRIORITY_MAX") {
+            let s = raw.trim();
+            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            if let Ok(v) = s.parse::<i32>() {
+                tracing::info!(max_priority = v, "title thread priority cap set via LARP_TITLE_PRIORITY_MAX");
+                return Some(v.clamp(-2, 15));
+            }
+        }
+        let logical = bound_to()
+            .map(|m| m.count_ones() as usize)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        if logical <= 12 {
+            tracing::info!(
+                max_priority = 1,
+                logical,
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+            );
+            Some(1)
+        } else {
+            None
+        }
+    })
+}
+
+/// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
+/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
+/// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
+/// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        priority
+    } else {
+        match title_priority_max() {
+            Some(max_p) if priority > max_p => max_p,
+            _ => priority,
+        }
+    };
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
+}
+
+/// Keeps Windows wake boosts active when the title tries to disable them.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        !std::env::var("LARP_PRIORITY_BOOST")
+            .is_ok_and(|value| value.trim() == "0" || value.trim().eq_ignore_ascii_case("allow"))
+    });
+    if keep && disable != 0 {
+        tracing::debug!("priority boost: kept Windows wake boosts enabled");
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -542,32 +732,26 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
-    use std::ffi::OsStr;
+    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
 
     #[test]
-    fn cores_mode_reads_each_word_whatever_its_case() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        assert_eq!(parse_mode(None), Mode::Fast, "unset");
-        assert_eq!(mode("fast"), Mode::Fast);
-        assert_eq!(mode("title"), Mode::Title);
-        assert_eq!(mode("free"), Mode::Free);
-        assert_eq!(mode("FREE"), Mode::Free);
-        assert_eq!(mode(" Title\r"), Mode::Title);
-    }
-
-    #[test]
-    fn cores_mode_reads_empty_and_other_values_as_fast() {
-        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
-        for value in ["", " ", "fre", "freely", "1"] {
-            assert_eq!(mode(value), Mode::Fast, "{value:?}");
-        }
+    fn background_affinity_respects_classes_and_process_restrictions() {
+        assert_eq!(super::spare_cores(0xffff, 0x0fff), 0xf000);
+        assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
+        assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
+        assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
     }
 
     #[test]

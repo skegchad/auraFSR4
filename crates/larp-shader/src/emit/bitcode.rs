@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
@@ -296,6 +296,16 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    fast_fp: bool,
+    /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
+    /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
+    /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
+    strict_outputs: Vec<u32>,
+    /// Allows contracting single-use same-block non-strict `fmul + fadd` into
+    /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
+    allow_fmad_contract: bool,
+    /// Pixel blocks where the lowerer proved the quad executes together.
+    whole_quad: HashSet<usize>,
 }
 
 impl Module {
@@ -429,6 +439,17 @@ impl Module {
         }
     }
 
+    /// The value of an f32 constant; `None` for anything else.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {
@@ -453,46 +474,168 @@ impl Module {
         }
     }
 
-    #[cfg(all(test, windows))]
-    pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
-        self.insts.iter().filter_map(move |inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            let name = self.funcs[*func as usize].name.as_str();
-            let store = name.starts_with("dx.op.bufferStore.");
-            if !store && !name.starts_with("dx.op.bufferLoad.") {
-                return None;
-            }
-            let V::Inst(handle) = *args.get(1)? else { return None };
-            let Op::Call(annotate, props) = &self.insts[handle as usize].op else { return None };
-            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
-                return None;
-            }
-            let V::Const(props) = *props.get(2)? else { return None };
-            let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
-            let [kind, format] = values.as_slice() else { return None };
-            let props = [self.int_value(V::Const(*kind))?, self.int_value(V::Const(*format))?];
-            let mask = if store { self.int_value(*args.last()?) } else { None };
-            Some((name, props, mask))
-        })
+    /// Enables LLVM/DXIL `fast` math flags on non-position/non-depth f32 binary
+    /// instructions and fast-math algebraic folding in [`Module::optimise`].
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
     }
 
-    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
-    /// value added to that row if the row is `row + value` (`None` for a constant row).
-    #[cfg(test)]
-    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
-        self.insts.iter().filter_map(|inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
-                return None;
+    /// Marks output signature IDs whose backward dataflow cone must stay
+    /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
+    /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
+    pub fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
+    }
+
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
+    /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
+    /// a non-finite constant), traced up to `depth` hops through selects, phis,
+    /// bitcasts, negations, and `fabs`.
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp, 23 = Log, 25 = Rsqrt
+                                Some(21 | 23 | 25) => true,
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
             }
-            let row = *args.get(2)?;
-            if let Some(r) = self.int_value(row) {
-                return Some((r, None));
+            _ => false,
+        }
+    }
+
+    /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
+    /// LLVM `fast` flags and no `FMad` contraction):
+    /// - The full backward dataflow cone of every `storeOutput` /
+    ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
+    ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
+    ///   LDS loads/stores.
+    /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
+    ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
+    ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
+    /// - Float `fdiv` (`v_rcp_f32`) and float binary ops directly consuming a
+    ///   potentially non-finite operand (`fdiv`, `log2`, `rsqrt`, `exp2`) so
+    ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
+    ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
+    ///   poisoned by LLVM `ninf`/`nnan`.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
             }
-            let V::Inst(i) = row else { return None };
-            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
-            Some((self.int_value(a)?, Some(b)))
-        }).collect()
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (self.may_be_non_finite(*a, 2)
+                                || self.may_be_non_finite(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
+    }
+
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -584,6 +727,16 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    /// Blocks made so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Instructions made so far (`LARP_F16_NATIVE`'s operation counts).
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -1219,6 +1372,12 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1231,7 +1390,25 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-position/non-depth f32
+                        // arithmetic so NVIDIA's DXIL->SASS backend can emit 1-inst
+                        // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
+                        // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
+                        // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
+                        // sign-bit negations strictly IEEE-exact.
+                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        if self.fast_fp
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1529,7 +1706,16 @@ mod tests {
         let i1t = m.int(1);
         let i8t = m.int(8);
         let void = m.void();
-        assert_eq!(m.types, vec![TypeDef::Float, TypeDef::Int(32), TypeDef::Int(1), TypeDef::Int(8), TypeDef::Void]);
+        assert_eq!(
+            m.types,
+            vec![
+                TypeDef::Float,
+                TypeDef::Int(32),
+                TypeDef::Int(1),
+                TypeDef::Int(8),
+                TypeDef::Void,
+            ]
+        );
         assert_eq!(m.float(), f);
         assert_eq!(m.int(32), i32t);
         assert_eq!(m.int(1), i1t);

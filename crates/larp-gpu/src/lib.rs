@@ -16,17 +16,17 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
-mod ambient_rdna1;
-mod xefg;
-mod pace;
 mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cullfirst;
+pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
@@ -43,6 +43,8 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
+mod ambient_rdna1;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -54,14 +56,14 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
-/// The programs of the title's depth of field, listed; nothing acts on them yet.
-pub mod dof;
-pub mod mfg;
-pub mod slfg;
+pub mod framewarp;
+pub mod rr;
+pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
+pub mod xefg;
 mod fsrfg;
-mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -78,37 +80,35 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
-mod perf_flags;
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
-pub mod hdr;
-pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
-mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod streamline;
 pub mod regions;
-mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -128,10 +128,9 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
 mod texture;
 mod titleviews;
-pub mod planes;
+mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
@@ -143,10 +142,10 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
+    on_failure, on_frame_thread, set_frame_threads,
+    on_report, on_window_input, window_input,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -215,4 +214,9 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-pub mod hud_layout;
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -212,7 +218,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
- "iced-x86",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -221,11 +226,11 @@ dependencies = [
  "larp-pe",
  "larp-shader",
  "larp-tracy",
+ "larp-ultrawide",
  "memchr",
  "mimalloc",
  "tracing",
  "walkdir",
- "windows-sys",
 ]
 
 [[package]]
@@ -236,6 +241,13 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "larp-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -263,11 +275,11 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
- "larp-core",
  "larp-formats",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "smallvec",
  "tracing",
  "windows",
  "windows-sys",
@@ -280,10 +292,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "larp-core",
+ "larp-deflate",
  "larp-formats",
  "larp-game",
  "larp-gpu",
  "larp-loader",
+ "larp-opus",
  "larp-pe",
  "larp-tracy",
  "opus-pure",
@@ -306,6 +320,13 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -346,6 +367,13 @@ dependencies = [
  "tracy-client",
  "tracy-client-sys",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-ultrawide"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
 ]
 
 [[package]]
@@ -410,6 +438,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]

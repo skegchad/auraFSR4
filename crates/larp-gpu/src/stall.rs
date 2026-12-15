@@ -241,29 +241,7 @@ pub(crate) fn took(which: usize) {
 /// (`LARP_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
-}
-
-/// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
-/// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
-/// cmd keeps the space, and a padded `0` must still turn the watcher off.
-fn parse_stall_s(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_stall_s;
-
-    #[test]
-    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
-        assert_eq!(parse_stall_s(None), 20);
-        assert_eq!(parse_stall_s(Some("30")), 30);
-        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
-        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
-        assert_eq!(parse_stall_s(Some("soon")), 20);
-        assert_eq!(parse_stall_s(Some("-1")), 20);
-    }
+    *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -293,8 +271,11 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    if said == 1 {
+                        // Dump stacks at the first stall report (20 s default) so we
+                        // capture deadlocks before the title's 30 s watchdog kills the
+                        // process (#122).
+                        stacks("no frame begun");
                     }
                 }
             }

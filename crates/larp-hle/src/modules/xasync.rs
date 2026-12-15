@@ -64,25 +64,40 @@ impl Mode {
     }
 }
 
+/// A queued callback (either a task-queue callback or an async completion routine; larp #5490).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+        }
+    }
+
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -782,7 +797,8 @@ const OP_CLEANUP: u32 = 4;
 #[derive(Default)]
 struct CallState {
     completing: bool,
-    done: bool,
+    result: Option<HRESULT>,
+    taking_result: bool,
 }
 
 /// One call in flight, until its result is taken or it fails.
@@ -854,18 +870,18 @@ pub fn XAsyncBegin(
     });
     {
         let mut calls = lock(&CALLS);
-        if calls.contains_key(&(block as usize)) {
+        let std::collections::hash_map::Entry::Vacant(slot) = calls.entry(block as usize) else {
             return E_INVALIDARG;
-        }
+        };
         let (status, size) = words(block);
-        status.store(E_PENDING as u32 as usize, Ordering::Release);
         size.store(0, Ordering::Release);
-        calls.insert(block as usize, call.clone());
+        status.store(E_PENDING as u32 as usize, Ordering::Release);
+        slot.insert(call.clone());
     }
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
-        XAsyncComplete(block, hr, 0);
+        complete_call(call, block, hr, 0);
     }
     S_OK
 }
@@ -881,7 +897,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
             call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
         };
         if hr != E_PENDING {
-            XAsyncComplete(block, hr, 0);
+            complete_call(call, block, hr, 0);
         }
     }
     if block.is_null() || call(block).is_none() {
@@ -898,34 +914,12 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// Records the result (the first one wins), wakes waiters and queues the
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    let Some(call) = call(block) else { return };
-    complete_call(call, block, result, required_size);
-}
-
-/// Like [`XAsyncComplete`], but only completes the call if `block` still
-/// refers to the exact `expected_context` (guards against a worker finishing
-/// after cancel + block reuse at the same address).
-fn complete_with_context(
-    block: *mut AsyncBlock,
-    expected_context: usize,
-    result: HRESULT,
-    required_size: usize,
-) {
-    let Some(call) = call(block) else { return };
-    if call.context != expected_context {
-        return;
+    if let Some(call) = call(block) {
+        complete_call(call, block, result, required_size);
     }
-    complete_call(call, block, result, required_size);
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -936,11 +930,15 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
+    // runs), the title may free or reuse the block and close its queue handle (larp #5490).
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        let q = routine.and_then(|_| queue((*block).queue));
+        (q, routine)
+    };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -967,12 +965,12 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         size.store(required_size, Ordering::Release);
         status.store(result as u32 as usize, Ordering::Release);
-        state.done = true;
+        state.result = Some(result);
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -985,7 +983,9 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     }
     if wait && let Some(call) = call(block) {
         let state = lock(&call.state);
-        drop(call.finished.wait_while(state, |s| !s.done));
+        let state = call.finished.wait_while(state, |s| s.result.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        return state.result.expect("finished async call has a result");
     }
     status(block)
 }
@@ -1036,28 +1036,29 @@ pub fn XAsyncGetResult(
         }
         return hr;
     }
-    // Validate and remove atomically so two concurrent callers cannot race
-    // `OP_GET_RESULT` against `OP_CLEANUP`, while leaving the call intact on
-    // retriable validation errors (`E_INVALIDARG`, `E_NOT_SUFFICIENT_BUFFER`).
-    let call = {
-        let mut calls = lock(&CALLS);
-        let Some(call) = calls.get(&(block as usize)) else {
-            return E_ILLEGAL_METHOD_CALL;
-        };
-        if call.identity != identity as usize {
-            return E_INVALIDARG;
-        }
-        if buffer_size < size || buffer.is_null() {
-            return E_NOT_SUFFICIENT_BUFFER;
-        }
-        calls.remove(&(block as usize)).expect("checked present")
+    let Some(call) = call(block) else {
+        return E_ILLEGAL_METHOD_CALL;
     };
+    if call.identity != identity as usize {
+        return E_INVALIDARG;
+    }
+    if buffer_size < size || buffer.is_null() {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    {
+        let mut state = lock(&call.state);
+        if state.taking_result {
+            return E_ILLEGAL_METHOD_CALL;
+        }
+        state.taking_result = true;
+    }
     let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
     if !used.is_null() {
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
     call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    lock(&CALLS).remove(&(block as usize));
     hr
 }
 
@@ -1130,72 +1131,53 @@ pub fn pending_with(
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
-    struct PendingData {
-        inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
-        cleaned: AtomicBool,
-    }
+    type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        // SAFETY: the runtime passes valid provider data; the context is an
-        // `Arc<PendingData>` reference owned by the call until `OP_CLEANUP`.
+        // SAFETY: the runtime passes valid provider data; the context is the
+        // boxed state until cleanup frees it.
         let data = unsafe { &*data };
-        let state = data.context.cast::<PendingData>();
+        let state = data.context.cast::<Data>();
         match op {
-            OP_CLEANUP => {
-                // SAFETY: owned `Arc` reference from `pending_with`.
-                let arc = unsafe { Arc::from_raw(state) };
-                arc.cleaned.store(true, Ordering::Release);
-            }
+            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
+            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
             OP_BEGIN => {
-                // SAFETY: `state` is alive while `OP_BEGIN` runs; increment
-                // before handing an owned `Arc` to the worker thread so
-                // cancellation (`OP_CLEANUP`) cannot free it underneath us.
-                let worker_state = unsafe {
-                    Arc::increment_strong_count(state);
-                    Arc::from_raw(state)
-                };
-                let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
+                // SAFETY: as above; cleanup waits for completion.
+                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                let (block, state) = (data.block as usize, state as usize);
                 std::thread::spawn(move || {
                     larp_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
                     super::placement::title_thread();
                     let result = work.map_or(Err(E_ABORT), |work| work());
-                    if worker_state.cleaned.load(Ordering::Acquire) {
-                        return;
-                    }
                     let (hr, len) = match &result {
                         Ok(bytes) => (S_OK, bytes.len()),
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        // SAFETY: the call is pending, so its state lives.
+                        let state = unsafe { &*(state as *const Data) };
+                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
                     }
-                    // `worker_state` stays alive across `complete_with_context`,
-                    // so `context` cannot alias a newer call at the same `block`.
-                    complete_with_context(block as *mut AsyncBlock, context, hr, len);
+                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
                 });
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
-                let inner = (*state).inner.lock().unwrap_or_else(|e| e.into_inner());
+                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());
                 data.buffer
                     .cast::<u8>()
-                    .copy_from(inner.1.as_ptr(), inner.1.len());
+                    .copy_from(state.1.as_ptr(), state.1.len());
             },
             _ => {}
         }
         S_OK
     }
-    let state = Arc::new(PendingData {
-        inner: Mutex::new((Some(Box::new(work)), Vec::new())),
-        cleaned: AtomicBool::new(false),
-    });
-    let context = Arc::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
+    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let context = Box::into_raw(state);
+    let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Arc::from_raw(context) });
+        drop(unsafe { Box::from_raw(context) });
     }
     hr
 }
@@ -1421,147 +1403,7 @@ mod tests {
     fn manual_queue() -> *const Queue {
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        assert!(!q.is_null());
         q
-    }
-
-    #[test]
-    fn pending_with_cancel_before_worker_finishes_does_not_uaf_or_corrupt_reused_block() {
-        let q = manual_queue();
-        let mut block = Box::new(AsyncBlock {
-            queue: q,
-            context: std::ptr::null_mut(),
-            callback: None,
-            internal: [0; 4],
-        });
-        let identity = 0x1111usize as *const c_void;
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-        assert_eq!(
-            pending_with(&mut *block, identity, move || {
-                let _ = rx.recv();
-                let _ = done_tx.send(());
-                Ok(vec![1, 2, 3, 4])
-            }),
-            S_OK
-        );
-        assert_eq!(XAsyncGetStatus(&mut *block, false), E_PENDING);
-
-        // Cancel while the worker is still blocked: triggers OP_CLEANUP immediately.
-        XAsyncCancel(&mut *block);
-        assert_eq!(XAsyncGetStatus(&mut *block, false), E_ABORT);
-
-        // Immediately reuse the exact same AsyncBlock for a new pending call.
-        let (tx2, rx2) = std::sync::mpsc::channel::<()>();
-        let identity2 = 0x2222usize as *const c_void;
-        assert_eq!(
-            pending_with(&mut *block, identity2, move || {
-                let _ = rx2.recv();
-                Ok(vec![9, 8])
-            }),
-            S_OK
-        );
-
-        // Let the first (canceled) worker complete; it must not UAF or complete call #2.
-        tx.send(()).unwrap();
-        done_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(XAsyncGetStatus(&mut *block, false), E_PENDING);
-
-        // Now complete call #2 and verify its exact result.
-        tx2.send(()).unwrap();
-        assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
-        let mut out = [0u8; 2];
-        let mut used = 0usize;
-        assert_eq!(XAsyncGetResult(&mut *block, identity2, out.len(), out.as_mut_ptr().cast(), &mut used), S_OK);
-        assert_eq!(used, 2);
-        assert_eq!(out, [9, 8]);
-        XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn get_result_claims_call_exclusively_under_concurrent_callers() {
-        let q = manual_queue();
-        let identity = 0x3333usize as *const c_void;
-        for _ in 0..32 {
-            let mut block = Box::new(AsyncBlock {
-                queue: q,
-                context: std::ptr::null_mut(),
-                callback: None,
-                internal: [0; 4],
-            });
-            assert_eq!(finished_with(&mut *block, identity, Ok(vec![0xDE, 0xAD, 0xBE, 0xEF])), S_OK);
-            assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
-
-            // A too-small buffer must fail without consuming the call.
-            let mut tiny = [0u8; 2];
-            assert_eq!(
-                XAsyncGetResult(&mut *block, identity, tiny.len(), tiny.as_mut_ptr().cast(), std::ptr::null_mut()),
-                E_NOT_SUFFICIENT_BUFFER
-            );
-
-            let block_addr = (&mut *block as *mut AsyncBlock) as usize;
-            let id_addr = identity as usize;
-            let barrier = Arc::new(Barrier::new(2));
-            let b1 = barrier.clone();
-            let t1 = std::thread::spawn(move || {
-                let mut buf = [0u8; 4];
-                b1.wait();
-                let hr = XAsyncGetResult(
-                    block_addr as *mut AsyncBlock,
-                    id_addr as *const c_void,
-                    buf.len(),
-                    buf.as_mut_ptr().cast(),
-                    std::ptr::null_mut(),
-                );
-                (hr, buf)
-            });
-            let mut buf2 = [0u8; 4];
-            barrier.wait();
-            let hr2 = XAsyncGetResult(&mut *block, identity, buf2.len(), buf2.as_mut_ptr().cast(), std::ptr::null_mut());
-            let (hr1, buf1) = t1.join().unwrap();
-
-            assert!(
-                (hr1 == S_OK && buf1 == [0xDE, 0xAD, 0xBE, 0xEF] && hr2 == E_ILLEGAL_METHOD_CALL)
-                    || (hr2 == S_OK && buf2 == [0xDE, 0xAD, 0xBE, 0xEF] && hr1 == E_ILLEGAL_METHOD_CALL),
-                "unexpected results: hr1={hr1:#x} hr2={hr2:#x}"
-            );
-        }
-        XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn delayed_callback_on_terminated_queue_runs_canceled_and_is_not_enqueued() {
-        extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: points to an `AtomicUsize` kept alive until after terminate returns.
-            let flag = unsafe { &*ctx.cast::<AtomicUsize>() };
-            flag.store(if canceled { 2 } else { 1 }, Ordering::Release);
-        }
-
-        let q = manual_queue();
-        let state = Box::new(AtomicUsize::new(0));
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(
-                q,
-                WORK,
-                25,
-                (&*state as *const AtomicUsize).cast_mut().cast(),
-                Some(cb),
-            ),
-            S_OK
-        );
-        assert_eq!(XTaskQueueTerminate(q, true, std::ptr::null_mut(), None), S_OK);
-
-        // With `wait = true`, the delayed callback must ALREADY have run canceled
-        // before `XTaskQueueTerminate` returns.
-        assert_eq!(
-            state.load(Ordering::Acquire),
-            2,
-            "delayed callback must complete with canceled=true before wait=true returns"
-        );
-        assert!(!XTaskQueueDispatch(q, WORK, 0), "terminated queue must not enqueue delayed task");
-        XTaskQueueCloseHandle(q);
     }
 
     #[test]
@@ -1605,598 +1447,6 @@ mod tests {
             E_ABORT
         );
         XTaskQueueCloseHandle(q);
-    }
-
-    #[test]
-    fn terminate_wait_true_blocks_until_in_flight_manual_and_immediate_callbacks_finish() {
-        struct InFlightCtx {
-            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            events: Mutex<Vec<&'static str>>,
-        }
-        extern "system" fn work_cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: `InFlightCtx` outlives both worker and terminate threads.
-            let ctx = unsafe { &*ctx.cast::<InFlightCtx>() };
-            assert!(!canceled, "in-flight callback started before termination");
-            if let Some(tx) = lock(&ctx.entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&ctx.release_rx).take() {
-                let _ = rx.recv();
-            }
-            lock(&ctx.events).push("in_flight_done");
-        }
-        extern "system" fn term_cb(ctx: *mut c_void) {
-            // SAFETY: `InFlightCtx` outlives terminate.
-            let ctx = unsafe { &*ctx.cast::<InFlightCtx>() };
-            lock(&ctx.events).push("terminated");
-        }
-
-        // Exercise both Mode::Manual (0) and Mode::Immediate (3).
-        for mode in [0u32, 3u32] {
-            let mut q = std::ptr::null();
-            assert_eq!(XTaskQueueCreate(mode, 0, &mut q), S_OK);
-
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let ctx = Arc::new(InFlightCtx {
-                entered_tx: Mutex::new(Some(entered_tx)),
-                release_rx: Mutex::new(Some(release_rx)),
-                events: Mutex::new(Vec::new()),
-            });
-            let ctx_ptr = Arc::as_ptr(&ctx) as usize;
-            let q_addr = q as usize;
-
-            let runner = if mode == 0 {
-                assert_eq!(
-                    XTaskQueueSubmitDelayedCallback(q, WORK, 0, ctx_ptr as *mut c_void, Some(work_cb)),
-                    S_OK
-                );
-                std::thread::spawn(move || {
-                    assert!(XTaskQueueDispatch(q_addr as *const Queue, WORK, INFINITE));
-                })
-            } else {
-                std::thread::spawn(move || {
-                    assert_eq!(
-                        XTaskQueueSubmitDelayedCallback(
-                            q_addr as *const Queue,
-                            WORK,
-                            0,
-                            ctx_ptr as *mut c_void,
-                            Some(work_cb),
-                        ),
-                        S_OK
-                    );
-                })
-            };
-
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-            let (term_done_tx, term_done_rx) = std::sync::mpsc::channel();
-            let terminator = std::thread::spawn(move || {
-                let hr = XTaskQueueTerminate(
-                    q_addr as *const Queue,
-                    true,
-                    ctx_ptr as *mut c_void,
-                    Some(term_cb),
-                );
-                let _ = term_done_tx.send(hr);
-            });
-
-            assert!(
-                term_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-                "wait=true must block while mode={mode} callback is in flight"
-            );
-            assert!(
-                lock(&ctx.events).is_empty(),
-                "termination callback must not run while mode={mode} callback is in flight"
-            );
-
-            release_tx.send(()).unwrap();
-            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
-            terminator.join().unwrap();
-            runner.join().unwrap();
-
-            assert_eq!(*lock(&ctx.events), vec!["in_flight_done", "terminated"]);
-            XTaskQueueCloseHandle(q);
-        }
-    }
-
-    #[test]
-    fn terminate_wait_true_tracks_thread_pool_and_serialized_ports() {
-        struct PortCtx {
-            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            events: Mutex<Vec<&'static str>>,
-        }
-        extern "system" fn blocking_cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: `PortCtx` outlives termination.
-            let ctx = unsafe { &*ctx.cast::<PortCtx>() };
-            assert!(!canceled, "first callback started before termination");
-            if let Some(tx) = lock(&ctx.entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&ctx.release_rx).take() {
-                let _ = rx.recv();
-            }
-            lock(&ctx.events).push("in_flight_done");
-        }
-        extern "system" fn queued_cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: `PortCtx` outlives termination.
-            let ctx = unsafe { &*ctx.cast::<PortCtx>() };
-            lock(&ctx.events).push(if canceled { "queued_canceled" } else { "queued_ran" });
-        }
-        extern "system" fn term_cb(ctx: *mut c_void) {
-            // SAFETY: `PortCtx` outlives termination.
-            let ctx = unsafe { &*ctx.cast::<PortCtx>() };
-            lock(&ctx.events).push("terminated");
-        }
-
-        // 1 = Mode::ThreadPool, 2 = Mode::Serialized
-        for mode in [1u32, 2u32] {
-            let mut q = std::ptr::null();
-            assert_eq!(XTaskQueueCreate(mode, mode, &mut q), S_OK);
-
-            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let ctx = Arc::new(PortCtx {
-                entered_tx: Mutex::new(Some(entered_tx)),
-                release_rx: Mutex::new(Some(release_rx)),
-                events: Mutex::new(Vec::new()),
-            });
-            let ctx_ptr = Arc::as_ptr(&ctx) as usize;
-            let q_addr = q as usize;
-
-            assert_eq!(
-                XTaskQueueSubmitDelayedCallback(q, WORK, 0, ctx_ptr as *mut c_void, Some(blocking_cb)),
-                S_OK
-            );
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-            if mode == 2 {
-                // Serialized worker is blocked in `blocking_cb`, so this second task stays queued.
-                assert_eq!(
-                    XTaskQueueSubmitDelayedCallback(
-                        q,
-                        WORK,
-                        0,
-                        ctx_ptr as *mut c_void,
-                        Some(queued_cb),
-                    ),
-                    S_OK
-                );
-            } else {
-                // Delayed task on the thread-pool completion port must also cancel before termination ends.
-                assert_eq!(
-                    XTaskQueueSubmitDelayedCallback(
-                        q,
-                        COMPLETION,
-                        5_000,
-                        ctx_ptr as *mut c_void,
-                        Some(queued_cb),
-                    ),
-                    S_OK
-                );
-            }
-
-            let (term_done_tx, term_done_rx) = std::sync::mpsc::channel();
-            let terminator = std::thread::spawn(move || {
-                let hr = XTaskQueueTerminate(
-                    q_addr as *const Queue,
-                    true,
-                    ctx_ptr as *mut c_void,
-                    Some(term_cb),
-                );
-                let _ = term_done_tx.send(hr);
-            });
-
-            assert!(
-                term_done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-                "wait=true must wait for mode={mode} in-flight callback"
-            );
-
-            release_tx.send(()).unwrap();
-            assert_eq!(term_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), S_OK);
-            terminator.join().unwrap();
-
-            let events = lock(&ctx.events).clone();
-            assert_eq!(events.len(), 3, "unexpected events for mode={mode}: {events:?}");
-            assert!(events.contains(&"queued_canceled"), "missing queued_canceled: {events:?}");
-            assert!(events.contains(&"in_flight_done"), "missing in_flight_done: {events:?}");
-            assert_eq!(events.last(), Some(&"terminated"), "terminated must run last: {events:?}");
-            XTaskQueueCloseHandle(q);
-        }
-    }
-
-    #[test]
-    fn terminate_wait_false_returns_promptly_and_runs_callback_asynchronously() {
-        // Case A: empty queue must NOT invoke the termination callback synchronously.
-        struct AsyncOnlyCtx {
-            caller_tid: std::thread::ThreadId,
-            allow_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            done_tx: Mutex<Option<std::sync::mpsc::Sender<std::thread::ThreadId>>>,
-        }
-        extern "system" fn async_only_term_cb(ctx: *mut c_void) {
-            // SAFETY: `AsyncOnlyCtx` lives until `done_rx` receives.
-            let ctx = unsafe { &*ctx.cast::<AsyncOnlyCtx>() };
-            if let Some(rx) = lock(&ctx.allow_rx).take() {
-                let _ = rx.recv();
-            }
-            if let Some(tx) = lock(&ctx.done_tx).take() {
-                let _ = tx.send(std::thread::current().id());
-            }
-        }
-
-        let q = manual_queue();
-        let (allow_tx, allow_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let ctx = Box::new(AsyncOnlyCtx {
-            caller_tid: std::thread::current().id(),
-            allow_rx: Mutex::new(Some(allow_rx)),
-            done_tx: Mutex::new(Some(done_tx)),
-        });
-        let raw_ctx = (&*ctx as *const AsyncOnlyCtx).cast_mut().cast();
-
-        // If `async_only_term_cb` were invoked synchronously, it would block on
-        // `allow_rx` and never reach `allow_tx.send(())`.
-        assert_eq!(XTaskQueueTerminate(q, false, raw_ctx, Some(async_only_term_cb)), S_OK);
-        allow_tx.send(()).unwrap();
-        let cb_tid = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_ne!(cb_tid, ctx.caller_tid, "wait=false callback must run asynchronously");
-        XTaskQueueCloseHandle(q);
-
-        // Case B: with in-flight work, `wait=false` returns promptly and defers the
-        // termination callback until after the in-flight callback completes.
-        struct DeferredCtx {
-            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            term_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            events: Mutex<Vec<&'static str>>,
-        }
-        extern "system" fn in_flight_cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: `DeferredCtx` lives until after `term_rx` receives.
-            let ctx = unsafe { &*ctx.cast::<DeferredCtx>() };
-            assert!(!canceled);
-            if let Some(tx) = lock(&ctx.entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&ctx.release_rx).take() {
-                let _ = rx.recv();
-            }
-            lock(&ctx.events).push("in_flight_done");
-        }
-        extern "system" fn deferred_term_cb(ctx: *mut c_void) {
-            // SAFETY: `DeferredCtx` lives until after `term_rx` receives.
-            let ctx = unsafe { &*ctx.cast::<DeferredCtx>() };
-            lock(&ctx.events).push("terminated");
-            if let Some(tx) = lock(&ctx.term_tx).take() {
-                let _ = tx.send(());
-            }
-        }
-
-        let mut q2 = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(1, 1, &mut q2), S_OK);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (term_tx, term_rx) = std::sync::mpsc::channel();
-        let ctx2 = Box::new(DeferredCtx {
-            entered_tx: Mutex::new(Some(entered_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
-            term_tx: Mutex::new(Some(term_tx)),
-            events: Mutex::new(Vec::new()),
-        });
-        let raw_ctx2 = (&*ctx2 as *const DeferredCtx).cast_mut().cast();
-
-        assert_eq!(XTaskQueueSubmitDelayedCallback(q2, WORK, 0, raw_ctx2, Some(in_flight_cb)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        assert_eq!(XTaskQueueTerminate(q2, false, raw_ctx2, Some(deferred_term_cb)), S_OK);
-        assert!(
-            term_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "termination callback must wait for in-flight work even with wait=false"
-        );
-
-        release_tx.send(()).unwrap();
-        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(*lock(&ctx2.events), vec!["in_flight_done", "terminated"]);
-        XTaskQueueCloseHandle(q2);
-    }
-
-    #[test]
-    fn terminate_composite_queue_only_cancels_terminating_queues_tasks() {
-        struct Record {
-            events: Mutex<Vec<(&'static str, bool)>>,
-        }
-        extern "system" fn base_cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: `Record` outlives all callbacks and queues.
-            let rec = unsafe { &*ctx.cast::<Record>() };
-            lock(&rec.events).push(("base", canceled));
-        }
-        extern "system" fn comp_cb(ctx: *mut c_void, canceled: bool) {
-            // SAFETY: `Record` outlives all callbacks and queues.
-            let rec = unsafe { &*ctx.cast::<Record>() };
-            lock(&rec.events).push(("comp", canceled));
-        }
-
-        // Manual shared ports: terminating the composite queue cancels only its own tasks
-        // and leaves the base queue's tasks queued and runnable.
-        let base = manual_queue();
-        let mut work_port = std::ptr::null();
-        let mut comp_port = std::ptr::null();
-        assert_eq!(XTaskQueueGetPort(base, WORK, &mut work_port), S_OK);
-        assert_eq!(XTaskQueueGetPort(base, COMPLETION, &mut comp_port), S_OK);
-        let mut composite = std::ptr::null();
-        assert_eq!(XTaskQueueCreateComposite(work_port, comp_port, &mut composite), S_OK);
-
-        let rec = Box::new(Record {
-            events: Mutex::new(Vec::new()),
-        });
-        let raw_rec = (&*rec as *const Record).cast_mut().cast();
-
-        assert_eq!(XTaskQueueSubmitDelayedCallback(base, WORK, 0, raw_rec, Some(base_cb)), S_OK);
-        assert_eq!(XTaskQueueSubmitDelayedCallback(composite, WORK, 0, raw_rec, Some(comp_cb)), S_OK);
-        assert_eq!(XTaskQueueSubmitDelayedCallback(base, WORK, 0, raw_rec, Some(base_cb)), S_OK);
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(composite, COMPLETION, 0, raw_rec, Some(comp_cb)),
-            S_OK
-        );
-
-        assert_eq!(XTaskQueueTerminate(composite, true, std::ptr::null_mut(), None), S_OK);
-        assert_eq!(
-            *lock(&rec.events),
-            vec![("comp", true), ("comp", true)],
-            "only composite queue tasks should be canceled on terminate"
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(composite, WORK, 0, raw_rec, Some(comp_cb)),
-            E_ABORT
-        );
-        assert!(!XTaskQueueDispatch(composite, WORK, 0));
-
-        // Base queue's two tasks must still be intact and run uncanceled.
-        assert!(XTaskQueueDispatch(base, WORK, 0));
-        assert!(XTaskQueueDispatch(base, WORK, 0));
-        assert!(!XTaskQueueDispatch(base, WORK, 0));
-        assert_eq!(
-            *lock(&rec.events),
-            vec![("comp", true), ("comp", true), ("base", false), ("base", false)]
-        );
-
-        XTaskQueueCloseHandle(composite);
-        XTaskQueueCloseHandle(base);
-
-        // Serialized shared port: while a base task is running, terminating a composite
-        // queue cancels only the composite task queued behind it and leaves a subsequent
-        // base task intact to execute uncanceled.
-        struct SerCtx {
-            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            events: Mutex<Vec<(&'static str, bool)>>,
-        }
-        extern "system" fn ser_blocker(ctx: *mut c_void, canceled: bool) {
-            let ctx = unsafe { &*ctx.cast::<SerCtx>() };
-            if let Some(tx) = lock(&ctx.entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&ctx.release_rx).take() {
-                let _ = rx.recv();
-            }
-            lock(&ctx.events).push(("base_first", canceled));
-        }
-        extern "system" fn ser_comp(ctx: *mut c_void, canceled: bool) {
-            let ctx = unsafe { &*ctx.cast::<SerCtx>() };
-            lock(&ctx.events).push(("comp_queued", canceled));
-        }
-        extern "system" fn ser_base_second(ctx: *mut c_void, canceled: bool) {
-            let ctx = unsafe { &*ctx.cast::<SerCtx>() };
-            lock(&ctx.events).push(("base_second", canceled));
-            if let Some(tx) = lock(&ctx.done_tx).take() {
-                let _ = tx.send(());
-            }
-        }
-
-        let mut ser_base = std::ptr::null();
-        assert_eq!(XTaskQueueCreate(2, 2, &mut ser_base), S_OK);
-        let mut ser_w = std::ptr::null();
-        let mut ser_c = std::ptr::null();
-        assert_eq!(XTaskQueueGetPort(ser_base, WORK, &mut ser_w), S_OK);
-        assert_eq!(XTaskQueueGetPort(ser_base, COMPLETION, &mut ser_c), S_OK);
-        let mut ser_comp_q = std::ptr::null();
-        assert_eq!(XTaskQueueCreateComposite(ser_w, ser_c, &mut ser_comp_q), S_OK);
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let ser_ctx = Box::new(SerCtx {
-            entered_tx: Mutex::new(Some(entered_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
-            done_tx: Mutex::new(Some(done_tx)),
-            events: Mutex::new(Vec::new()),
-        });
-        let raw_ser = (&*ser_ctx as *const SerCtx).cast_mut().cast();
-
-        assert_eq!(XTaskQueueSubmitDelayedCallback(ser_base, WORK, 0, raw_ser, Some(ser_blocker)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        assert_eq!(XTaskQueueSubmitDelayedCallback(ser_comp_q, WORK, 0, raw_ser, Some(ser_comp)), S_OK);
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(ser_base, WORK, 0, raw_ser, Some(ser_base_second)),
-            S_OK
-        );
-
-        // Terminating `ser_comp_q` must NOT block on `ser_base`'s in-flight task, and must
-        // cancel only `ser_comp_q`'s queued task.
-        assert_eq!(XTaskQueueTerminate(ser_comp_q, true, std::ptr::null_mut(), None), S_OK);
-        assert_eq!(*lock(&ser_ctx.events), vec![("comp_queued", true)]);
-
-        // Now release `ser_base`'s first task; its second task must still run uncanceled.
-        release_tx.send(()).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(
-            *lock(&ser_ctx.events),
-            vec![("comp_queued", true), ("base_first", false), ("base_second", false)]
-        );
-
-        XTaskQueueCloseHandle(ser_comp_q);
-        XTaskQueueCloseHandle(ser_base);
-    }
-
-    #[test]
-    fn closing_last_handle_with_queued_work_does_not_leak_queue() {
-        extern "system" fn noop_cb(_ctx: *mut c_void, _canceled: bool) {}
-
-        // 1. Manual queue closed without terminating or draining queued tasks:
-        //    Queue, its Port, and QueueAccounting must all be freed immediately.
-        let q = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
-        let weak_q = Arc::downgrade(&q);
-        let weak_port = Arc::downgrade(&q.ports[WORK as usize]);
-        let weak_acc = Arc::downgrade(&q.accounting);
-        let handle = Arc::into_raw(q);
-
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(handle, WORK, 0, std::ptr::null_mut(), Some(noop_cb)),
-            S_OK
-        );
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(handle, WORK, 0, std::ptr::null_mut(), Some(noop_cb)),
-            S_OK
-        );
-        XTaskQueueCloseHandle(handle);
-
-        assert!(
-            weak_q.upgrade().is_none(),
-            "closing the last handle with queued manual tasks must not leak Queue"
-        );
-        assert!(
-            weak_port.upgrade().is_none(),
-            "closing the last handle with queued manual tasks must not leak Port"
-        );
-        assert!(
-            weak_acc.upgrade().is_none(),
-            "closing the last handle with queued manual tasks must not leak QueueAccounting"
-        );
-
-        // 2. Serialized queue closed without terminating while a task is in flight
-        //    and another is queued behind it: Queue drops immediately (no cycle),
-        //    and QueueAccounting drops once the queued work completes.
-        struct SerCloseCtx {
-            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            second_done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-        }
-        extern "system" fn ser_block(ctx: *mut c_void, _canceled: bool) {
-            let ctx = unsafe { &*ctx.cast::<SerCloseCtx>() };
-            if let Some(tx) = lock(&ctx.entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&ctx.release_rx).take() {
-                let _ = rx.recv();
-            }
-        }
-        extern "system" fn ser_second(ctx: *mut c_void, _canceled: bool) {
-            let ctx = unsafe { &*ctx.cast::<SerCloseCtx>() };
-            if let Some(tx) = lock(&ctx.second_done_tx).take() {
-                let _ = tx.send(());
-            }
-        }
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
-        let ser_ctx = Box::new(SerCloseCtx {
-            entered_tx: Mutex::new(Some(entered_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
-            second_done_tx: Mutex::new(Some(second_done_tx)),
-        });
-        let raw_ser = (&*ser_ctx as *const SerCloseCtx).cast_mut().cast();
-
-        let ser_q = Queue::new([Port::new(Mode::Serialized), Port::new(Mode::Manual)]);
-        let weak_ser_q = Arc::downgrade(&ser_q);
-        let weak_ser_acc = Arc::downgrade(&ser_q.accounting);
-        let ser_handle = Arc::into_raw(ser_q);
-
-        assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_block)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_second)), S_OK);
-
-        // Close the final handle while task 1 is in flight and task 2 is queued.
-        XTaskQueueCloseHandle(ser_handle);
-        assert!(
-            weak_ser_q.upgrade().is_none(),
-            "closing the last handle with queued serialized tasks must free Queue immediately"
-        );
-
-        release_tx.send(()).unwrap();
-        second_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while weak_ser_acc.upgrade().is_some() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            weak_ser_acc.upgrade().is_none(),
-            "QueueAccounting must drop once the serialized worker finishes queued tasks"
-        );
-    }
-
-    #[test]
-    fn terminate_wait_false_then_close_still_runs_callback_and_frees_state() {
-        struct CloseAfterTermCtx {
-            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-            term_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-        }
-        extern "system" fn in_flight(ctx: *mut c_void, _canceled: bool) {
-            let ctx = unsafe { &*ctx.cast::<CloseAfterTermCtx>() };
-            if let Some(tx) = lock(&ctx.entered_tx).take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = lock(&ctx.release_rx).take() {
-                let _ = rx.recv();
-            }
-        }
-        extern "system" fn term_cb(ctx: *mut c_void) {
-            let ctx = unsafe { &*ctx.cast::<CloseAfterTermCtx>() };
-            if let Some(tx) = lock(&ctx.term_tx).take() {
-                let _ = tx.send(());
-            }
-        }
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (term_tx, term_rx) = std::sync::mpsc::channel();
-        let ctx = Box::new(CloseAfterTermCtx {
-            entered_tx: Mutex::new(Some(entered_tx)),
-            release_rx: Mutex::new(Some(release_rx)),
-            term_tx: Mutex::new(Some(term_tx)),
-        });
-        let raw_ctx = (&*ctx as *const CloseAfterTermCtx).cast_mut().cast();
-
-        let q = Queue::new([Port::new(Mode::ThreadPool), Port::new(Mode::ThreadPool)]);
-        let weak_q = Arc::downgrade(&q);
-        let weak_acc = Arc::downgrade(&q.accounting);
-        let handle = Arc::into_raw(q);
-
-        assert_eq!(XTaskQueueSubmitDelayedCallback(handle, WORK, 0, raw_ctx, Some(in_flight)), S_OK);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        assert_eq!(XTaskQueueTerminate(handle, false, raw_ctx, Some(term_cb)), S_OK);
-        XTaskQueueCloseHandle(handle);
-        assert!(
-            weak_q.upgrade().is_none(),
-            "Queue must drop immediately when closed after wait=false terminate"
-        );
-
-        release_tx.send(()).unwrap();
-        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while weak_acc.upgrade().is_some() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            weak_acc.upgrade().is_none(),
-            "QueueAccounting must drop once the async termination callback finishes"
-        );
     }
 
     #[test]

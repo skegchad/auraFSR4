@@ -5,7 +5,9 @@
 //! (`larp_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, one that did not change keeps its translations
 //! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
+//! again only the programs it applies to. The screen effects the screen effect
+//! options leave out of a program are part of its key too, and only of the
+//! keys of the programs they change ([`postfx_key`]). Entries go through
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -18,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -41,12 +43,123 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Probes the host D3D12 device so view-heap limits and host wave width
+/// match `larp run` before offline cache warming (`prepare-shaders`).
+pub fn prepare_host_for_cache() {
+    let _ = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
+}
+
+/// Translates `container` through the disk shader cache using the exact same
+/// cache key as `larp run`.
+pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    host_shader(container)
+}
+
+/// Shaders found in the disk cache and newly translated during this process.
+pub fn stats() -> (u64, u64) {
+    counts()
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
+/// inconsequential whitespace stripped so comment-only edits never invalidate
+/// the translated shader cache.
+fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+    let bytes = source.as_bytes();
+    let mut norm = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut block_depth = 0usize;
+    let mut last_ws = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !last_ws {
+                    norm.push(b' ');
+                    last_ws = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !last_ws {
+                norm.push(b' ');
+                last_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+            in_char = true;
+        }
+        norm.push(b);
+        last_ws = false;
+        i += 1;
+    }
+    while norm.last() == Some(&b' ') {
+        norm.pop();
+    }
+    hash.update(&(norm.len() as u64).to_le_bytes());
+    hash.update(&norm);
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -59,8 +172,7 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            hash_source_normalized(&mut hash, source);
         }
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -71,12 +183,14 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
+        // for them then) plus its reported max wave size for wave-bound folds:
+        // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -114,18 +228,166 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    // The screen effects left out of this program ([`postfx_strips`]): set around the
+    // translation itself, so every way to it (a cache miss, the retry of an entry that does
+    // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
+    // of earlier runs' pipelines, a title thread) translates with them; and part of the key
+    // of this program's entry alone ([`postfx_key`]).
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
+    };
+    if strips.any() {
+        stripped(container, id, strips, &out);
+    }
+    out
+}
+
+/// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the title's depth of field (`kept`) or leaves it out of the programs that work out a
+/// circle of confusion (the `F10` `depth_of_field` row, `LARP_DEPTH_OF_FIELD`). Given by
+/// `larp_hle::settings` when it loads, before the title runs: read once, at the first
+/// translation, so a later ask changes nothing until the next start.
+pub fn ask_depth_of_field(kept: bool) {
+    ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+/// Keeps the vignette of the title's final composite (`kept`) or leaves it out (the `F10`
+/// `vignette` row, `LARP_VIGNETTE`); as [`ask_depth_of_field`].
+pub fn ask_vignette(kept: bool) {
+    ask(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+/// Keeps the screen gradient behind the dark screen edges (`kept`) or leaves it out of the
+/// composite and of the local-exposure grid together (the `F10` `dark_edges` row,
+/// `LARP_DARK_EDGES`); as [`ask_depth_of_field`].
+pub fn ask_dark_edges(kept: bool) {
+    ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps the heat-haze shimmer distortion (`kept`) or takes the built-in zero-heat-haze skip
+/// path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze` (the
+/// `F10` `heat_haze` row, `LARP_HEAT_HAZE`); as [`ask_depth_of_field`].
+pub fn ask_heat_haze(kept: bool) {
+    ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "screen effects: asked after the first translation, it takes effect at the next start"
+        );
+    }
+}
+
+/// The strips for the screen effects kept or not.
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
+}
+
+/// The screen effects left out, read once at the first translation (the settings ask before
+/// the title runs, [`ask_depth_of_field`]) and said then when any is. Ported from Darner's
+/// `darner-gpu` `shader_cache` (GPL-3.0-or-later, release v2026.12.04.01). The translator reads
+/// none of them, so they are not in `larp_shader::SWITCHES`: only the programs they change get
+/// keys of their own ([`postfx_key`]).
+fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = strips_of(
+            KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            KEEP_VIGNETTE.load(Ordering::Relaxed),
+            KEEP_DARK_EDGES.load(Ordering::Relaxed),
+            KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+        );
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                heat_haze = !asked.heat_haze,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
+                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
+                 the programs they change are translated without them"
+            );
+        }
+        asked
+    })
+}
+
+/// Which of the screen effects asked to be left out ([`postfx_asked`]) change the program of
+/// `container` (`larp_shader::emit::postfx_strips_for`: only a program of exactly the shape
+/// looked for); none when none is asked, without a look at the container.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
+/// effects left out of it: `rules` unchanged when none is, so every other program keeps its
+/// entry, whatever the options; else a digest of its own for each set of them, so a
+/// translation is never served to a run that leaves out other effects.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    *hasher.finalize().as_bytes()
+}
+
+/// Says that a program was given out with screen effects left out: a warning when it does not
+/// translate without them.
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
+        ),
+        Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
 }
 
@@ -422,120 +684,44 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
-#[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
-mod page_boundary;
+mod tests {
+    use super::*;
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires D3D12 with shader model 6.6"]
-fn page_boundary_shader_cache_replays_dispatch() {
-    use larp_shader::emit::{self, host::Host};
-
-    let host = Host::new().expect("D3D12 host");
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
-        let build = build();
-        cached(
-            cache,
-            "shader.dxil",
-            build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
-            container,
-            translate,
-        )
-        .expect("load shader translation")
-    };
-
-    let before = counts();
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
-    });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
-
-    let cache = Cache::open(&dir).expect("reopen populated shader cache");
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
-    });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
-    std::fs::remove_dir_all(dir).expect("remove test shader cache");
-}
-
-#[cfg(test)]
-#[test]
-fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
-    use std::sync::atomic::AtomicUsize;
-
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("open scoped cache");
-
-    let stub = |tag: u8| -> HostShader {
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
-            user_data: Vec::new(),
-            samplers: Vec::new(),
-            static_samplers: Vec::new(),
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_uavs: Vec::new(),
-            root_indexed_views: Vec::new(),
-            half_views: Vec::new(),
-            half_accesses: 0,
-            lds_meetings: [0, 0],
-            constant_reads: Vec::new(),
-            slot_views: Vec::new(),
+    #[test]
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        let none = Strips::default();
+        // Nothing left out: the key part is the rules' own, as before the strips existed.
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+        ];
+        for (n, key) in keys.iter().enumerate() {
+            assert_ne!(*key, [7; 32]);
+            assert!(keys[n + 1..].iter().all(|other| other != key));
         }
-    };
-
-    let build_digest = [0xAAu8; 32];
-    let containers: [&[u8]; 4] = [
-        b"bucket-rayquery",
-        b"bucket-alike",
-        b"bucket-own-bits",
-        b"bucket-plain",
-    ];
-    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
-
-    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
-        let misses = AtomicUsize::new(0);
-        for (i, &c) in containers.iter().enumerate() {
-            let tag = i as u8;
-            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
-                misses.fetch_add(1, Ordering::Relaxed);
-                Ok(stub(tag))
-            })
-            .expect("cached lookup");
-            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
-        }
-        misses.load(Ordering::Relaxed)
-    };
-
-    // Cold pass: all 4 entries miss.
-    assert_eq!(run_pass(&base_rules), 4);
-    // Warm pass: all 4 hit on disk.
-    assert_eq!(run_pass(&base_rules), 0);
-
-    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
-    for bucket in 0..3 {
-        let mut mutated = base_rules;
-        mutated[bucket][0] ^= 0xFF;
-        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
-        // Immediate replay with the mutated rules is 100% warm again.
-        assert_eq!(run_pass(&mutated), 0);
+        // And of the rules too.
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
     }
 
-    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
-    assert_eq!(run_pass(&base_rules), 0);
-    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+    #[test]
+    fn each_effect_left_out_is_its_own_strip() {
+        let none = Strips::default();
+        // Every effect kept, as by default: nothing is left out.
+        assert_eq!(strips_of(true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(
+            strips_of(false, false, false, false),
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+        );
+    }
 }

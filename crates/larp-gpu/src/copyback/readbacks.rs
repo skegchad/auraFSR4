@@ -41,6 +41,44 @@ use crate::shadow::{Shadow, joined};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[test]
+fn seqlock_rejects_a_sample_taken_before_a_landing_or_upload() {
+    let bytes = [0x11; 16];
+    let start = bytes.as_ptr() as usize;
+    created(start, bytes.len(), true);
+    let rb = at(start).unwrap();
+    assert!(released(start));
+
+    let first = *blake3::hash(&bytes).as_bytes();
+    let second = *blake3::hash(&[0x22; 16]).as_bytes();
+    rb.finish_upload(first);
+    assert_eq!(rb.compare_seqlocked(|| Some(first)), Compared::Equal(first, 2));
+
+    rb.begin_land();
+    assert_eq!(rb.compare_seqlocked(|| panic!("landing in progress")), Compared::NotJudged);
+    rb.finish_land(Some(first));
+    assert_eq!(
+        rb.compare_seqlocked(|| {
+            rb.begin_land();
+            rb.finish_land(Some(second));
+            Some(first)
+        }),
+        Compared::NotJudged
+    );
+    assert_eq!(
+        rb.compare_seqlocked(|| {
+            rb.finish_upload(first);
+            Some(second)
+        }),
+        Compared::NotJudged
+    );
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(second)),
+        Compared::Different { now: second, seq: 8, had_hash: true }
+    );
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -120,15 +158,18 @@ impl Readback {
     fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
         const MOST: usize = 4;
         let finished = crate::host::finished();
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-            b.1 = number;
-            return Some(b.0.clone());
+        {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
+                b.1 = number;
+                return Some(b.0.clone());
+            }
         }
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
         crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }
@@ -588,11 +629,18 @@ pub(crate) fn land(backs: Vec<Back>) {
                 crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
             });
         }
+        // When the landing overwrote the entire object, hash the mapped
+        // read-back buffer directly instead of re-reading title memory through
+        // `title_hash` + `SCRATCH`.
+        let direct_hash = (c.ranges.as_slice() == [(0, rb.len)]).then(|| {
+            // SAFETY: mapped above with `Begin = 0, End = rb.len`.
+            *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes()
+        });
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
-        rb.finish_land(title_hash(rb));
+        rb.finish_land(direct_hash.or_else(|| title_hash(rb)));
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);

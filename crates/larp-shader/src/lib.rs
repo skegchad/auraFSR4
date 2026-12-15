@@ -37,51 +37,45 @@ pub enum ShaderError {
     Unsupported { offset: usize, what: &'static str },
 }
 
-/// Subsystem sources included per-program via [`emit::rules_for`] rather than
-/// hashing them into every shader's global key (`emit/rayquery.rs` and
-/// `emit/sites/plan.rs` for inline ray-query sites, `emit/alike.rs` for
-/// `by_hash::ALIKE`, `emit/own_bits.rs` for wave64 CS > 32 threads on wave32
-/// hosts, `emit/bitcode/pairs.rs` for `Rule::LanePairs`, `emit/intersect.rs`
-/// for BVH ray-intersection opcodes, `emit/lower/perm.rs` for `v_perm_b32` /
-/// `v_movrel*`, and `emit/counted.rs` for shaders with backward branches).
-pub(crate) const SCOPED_ALIKE: &str = include_str!("emit/alike.rs");
-pub(crate) const SCOPED_OWN_BITS: &str = include_str!("emit/own_bits.rs");
-pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
-pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
-pub(crate) const SCOPED_PAIRS: &str = include_str!("emit/bitcode/pairs.rs");
-pub(crate) const SCOPED_INTERSECT: &str = include_str!("emit/intersect.rs");
-pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
-pub(crate) const SCOPED_COUNTED: &str = include_str!("emit/counted.rs");
-
-/// The translator's core sources, by which translations kept on disk tell
+/// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,
-/// 4436f8f1).
-///
-/// Excluded here (all verified in `tests/sources.rs`):
-/// - Data files of rules by hash (`emit/by_hash/*.rs`, `emit/sites/table.rs`):
-///   keyed per program via [`emit::rules_for`].
-/// - Scoped subsystem implementations ([`scoped_sources`]): keyed per matching
-///   program inside [`emit::rules_for`].
-/// - Auxiliary/test/non-translator sources ([`aux_sources`]): never executed
-///   by [`emit::translate`] or [`emit::translate_quad_masked`].
+/// 4436f8f1). Every source file of the crate but the data files of the
+/// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
+/// tables read by the code of `emit::by_hash` and `emit::sites`): each
+/// translation is kept by what of them applies to its program instead
+/// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
+        include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/counted.rs"),
+        include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
+        include_str!("emit/host.rs"),
+        include_str!("emit/interphigh.rs"),
+        include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/own_bits.rs"),
+        include_str!("emit/postfx.rs"),
+        include_str!("emit/rect.rs"),
+        include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
@@ -97,68 +91,49 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// Optional translation subsystems hashed per-program in [`emit::rules_for`]
-/// rather than globally in [`sources`].
-pub fn scoped_sources() -> &'static [&'static str] {
-    &[
-        SCOPED_ALIKE,
-        SCOPED_OWN_BITS,
-        SCOPED_RAYQUERY,
-        SCOPED_SITES_PLAN,
-        SCOPED_PAIRS,
-        SCOPED_INTERSECT,
-        SCOPED_PERM,
-        SCOPED_COUNTED,
-    ]
-}
-
-/// Crate source files outside shader translation (`emit::translate` /
-/// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
-/// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
-pub fn aux_sources() -> &'static [&'static str] {
-    &[
-        include_str!("emit/buffer_tests.rs"),
-        include_str!("emit/host.rs"),
-        include_str!("emit/rect.rs"),
-        include_str!("emit/validator.rs"),
-    ]
-}
-
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
-/// `LARP_SOFT_RT=1` (GPUs below DXR tier 1.1, e.g. GTX 16xx): ray tracing in software.
-/// The title's walks are kept as translated (the console's node test, emulated in plain
-/// DXIL, no ray queries), the console's own structure builder builds the structures in title
-/// memory, and replacements that trace host structures are not used. Read once.
+/// what a kept translation was made with. The screen effect options
+/// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `larp-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
+/// `LARP_SOFT_RT=1` (GPUs below DXR tier 1.1, e.g. GTX 16xx; from AURA): ray tracing in
+/// software. The title's walks are kept as translated, and replacements that trace host
+/// structures are not used. Read once.
 pub fn soft_rt() -> bool {
     static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SOFT.get_or_init(|| {
-        let v = std::env::var_os("LARP_SOFT_RT");
-        v.as_deref().and_then(|v| v.to_str()).is_some_and(|v| {
+        std::env::var("LARP_SOFT_RT").is_ok_and(|v| {
             let v = v.trim();
             !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
         })
     })
 }
 
-/// `LARP_SOFT_RT_MISS=1` (with [`soft_rt`]): every node test of a walk answers a miss (a box
-/// with no children, a triangle not hit), so every ray of the title's walks leaves the scene
-/// unblocked. Nothing builds the title's structures in that mode; their memory holds no
-/// structure, and a walk over it gives noise. Read once.
+/// `LARP_SOFT_RT_MISS=1`: every node test of a walk answers a miss, so every ray of the
+/// title's walks leaves the scene unblocked. Without host ray tracing nothing builds the
+/// title's structures, and a walk over their memory gives noise (white specks over sunlit
+/// ground, light through walls). With [`soft_rt`] every ray-traced program runs so (its
+/// cost stays: about 17 fps against 27 on a GTX 1660); without it, the "light" mode, the
+/// programs translated with host queries are dropped as the layer does with no host ray
+/// tracing, and only the few that keep their walks run, answering a miss. Read once.
 pub fn soft_rt_miss() -> bool {
     static MISS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MISS.get_or_init(|| {
-        soft_rt()
-            && std::env::var("LARP_SOFT_RT_MISS")
+        std::env::var("LARP_SOFT_RT_MISS")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
 pub const SWITCHES: &[&str] = &[
-    "LARP_LOOP_REPORT",
     "LARP_SOFT_RT",
     "LARP_SOFT_RT_MISS",
+    "LARP_CLASSIFIER_UINT",
+    "LARP_F16_NATIVE",
+    "LARP_INTERP_HIGH_HALF",
+    "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_MESH_EXACT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

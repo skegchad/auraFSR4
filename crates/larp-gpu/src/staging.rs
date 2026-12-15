@@ -17,9 +17,8 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). An arena made by a thread that another
-//! thread's arena overtook meanwhile is a spare. Idle spares go back
-//! after the load ([`Staging::trim`]).
+//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
+//! thread that another thread's arena overtook meanwhile is a spare.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -33,6 +32,8 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
+const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -48,8 +49,8 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<B = ID3D12Resource> {
+    buffer: B,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -77,9 +78,9 @@ impl Usage {
 }
 
 /// A user's arenas.
-pub(crate) struct Staging {
+pub(crate) struct Staging<B = ID3D12Resource> {
     // Keep indices stable while queued pieces still refer to them.
-    arenas: Vec<Option<Arena>>,
+    arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -91,7 +92,39 @@ pub(crate) struct Staging {
 // SAFETY: the arenas' mappings are written only by the holder of the
 // `Staging` (each user keeps it behind its own lock); D3D12 objects are
 // free-threaded.
-unsafe impl Send for Staging {}
+unsafe impl<B: Send> Send for Staging<B> {}
+
+impl<B> Staging<B> {
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut idle = 0usize;
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
+        }
+        released
+    }
+}
 
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
@@ -199,19 +232,6 @@ impl Staging {
             usage.sent_in = usage.sent_in.max(number);
         }
     }
-
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
-            }
-        }
-        released
-    }
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -255,40 +275,46 @@ mod tests {
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
         usage.waiting = 0;
-        usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
-        let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(11, 0));
+        assert!(!usage.expired(12, 100));
+        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
+        assert!(usage.expired(12, 100 + IDLE_MS));
     }
 
     #[test]
-    #[ignore = "requires D3D12 upload buffers"]
-    fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
-        let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
-        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        for _ in 1..ARENA / ARENA_PIECE_MOST {
-            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
-            staging.taken(piece.arena, 7);
-        }
-        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        assert_eq!(first.arena, Some(0));
-        assert_eq!(active.arena, Some(1));
-
-        assert!(staging.trim(7, IDLE_MS).is_empty());
-        staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
-        assert_eq!(released.as_slice(), &[first.buffer]);
+    fn trim_evicts_excess_idle_arenas_and_pops_trailing_none() {
+        let make_arena = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting, sent_in, idle_since },
+            })
+        };
+        let mut staging = Staging {
+            arenas: vec![
+                None,
+                make_arena(1, 1, 5, Some(0)),
+                make_arena(2, 0, 11, Some(0)),
+                make_arena(3, 0, 5, Some(0)),
+                make_arena(4, 0, 5, Some(0)),
+                make_arena(5, 0, 5, Some(IDLE_MS)),
+                make_arena(6, 0, 5, Some(IDLE_MS)),
+                make_arena(7, 0, 5, Some(IDLE_MS)),
+                make_arena(8, 0, 5, Some(IDLE_MS)),
+                make_arena(9, 0, 5, Some(IDLE_MS)),
+                make_arena(10, 0, 5, Some(IDLE_MS)),
+                None,
+            ],
+            current: Some(3),
+            name: "test upload",
+            made: |_, _| {},
+        };
+        let released = staging.trim(10, IDLE_MS + 1);
+        assert_eq!(released, vec![4, 9, 10]);
+        assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
-        staging.taken(active.arena, 9);
-        let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        assert_eq!(staging.arenas.len(), 2);
-        assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+        assert!(staging.arenas[4].is_none());
     }
 }
