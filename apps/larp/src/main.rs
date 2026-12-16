@@ -267,7 +267,8 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
-                mods::start_ultrawide(exe.parent());
+                let resolution = mods::settings_resolution(&exe);
+                mods::start_ultrawide(exe.parent(), resolution);
                 mods::load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)

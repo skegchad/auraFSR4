@@ -148,9 +148,9 @@ pub(super) fn default_text() -> String {
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
-; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F10) shows the same options and writes
-; each change here at once, keeping these comments. An environment variable that sets the same thing
+; `default` leaves the title's own value or the layer's default. Resolution defaults to Auto, capped
+; at 1080p. The menu over the game (F10) shows the same options and writes each change here at once,
+; keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
 ",
@@ -165,7 +165,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -173,7 +173,8 @@ pub(super) fn default_text() -> String {
                 tail.push_str(&format!(" {var} wins over it."));
             }
             out.push_str(&format!("; {tail}\n"));
-            out.push_str(&format!("{} = default\n", s.key));
+            let default = if s.key == "resolution" { "auto" } else { "default" };
+            out.push_str(&format!("{} = {default}\n", s.key));
         }
     }
     out

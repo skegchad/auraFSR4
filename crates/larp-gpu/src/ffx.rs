@@ -238,10 +238,18 @@ pub struct Api {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+static HELIX_API: OnceLock<Api> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Library { Amd, Helix }
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api() -> Option<&'static Api> {
     API.get()
+}
+
+pub fn api_for(library: Library) -> Option<&'static Api> {
+    match library { Library::Amd => api(), Library::Helix => HELIX_API.get() }
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
@@ -252,6 +260,10 @@ pub fn backend() -> Option<BackendDx12> {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn helix_loader_path(exe: &std::path::Path) -> Option<String> {
+    exe.parent().map(|p| p.join("helixsr").join("amd_fidelityfx_loader_dx12.dll").to_string_lossy().into_owned())
 }
 
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
@@ -266,7 +278,11 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
+    versions_for(Library::Amd, create_desc_type)
+}
+
+pub fn versions_for(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
+    let (Some(api), Some(host)) = (api_for(library), crate::host::host()) else { return Vec::new() };
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -305,7 +321,11 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
 
 /// The version a made context runs, as the runtime names it.
 pub fn provider(context: &mut Context) -> Option<String> {
-    let api = api()?;
+    provider_for(Library::Amd, context)
+}
+
+pub fn provider_for(library: Library, context: &mut Context) -> Option<String> {
+    let api = api_for(library)?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
@@ -323,13 +343,26 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+pub fn prepare_helix() -> Result<String, String> {
+    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+    ANSWER.get_or_init(|| load_as(Library::Helix)).clone()
+}
+
 fn load() -> Result<String, String> {
+    load_as(Library::Amd)
+}
+
+fn load_as(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
+    let folder = if library == Library::Helix {
+        helix_loader_path(&std::env::current_exe().map_err(|e| format!("cannot locate executable: {e}"))?)
+            .and_then(|p| std::path::Path::new(&p).parent().map(|p| p.to_string_lossy().into_owned()))
+            .ok_or("cannot locate executable folder for helixsr")?
+    } else { std::env::var("LARP_FSR_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")? };
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
@@ -356,12 +389,20 @@ fn load() -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
-    let _ = API.set(api);
+    match library { Library::Amd => { let _ = API.set(api); }, Library::Helix => { let _ = HELIX_API.set(api); } }
     let names = |kind| {
-        let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
+        let v: Vec<String> = versions_for(library, kind).into_iter().map(|(id, name)| format!("{name} [id {id:#x}]")).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
     };
     let upscaler = names(CREATE_UPSCALE);
-    let framegeneration = names(CREATE_FRAMEGENERATION);
-    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+    if library == Library::Helix { Ok(format!("HelixSR FidelityFX loader {path}; upscaler versions {upscaler}")) }
+    else { let framegeneration = names(CREATE_FRAMEGENERATION); Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}")) }
+}
+
+#[cfg(test)]
+mod helix_path_tests {
+    #[test]
+    fn helix_loader_is_in_its_own_sibling_folder() {
+        assert_eq!(super::helix_loader_path(std::path::Path::new(r"C:\AURA\aura.exe")).unwrap(), r"C:\AURA\helixsr\amd_fidelityfx_loader_dx12.dll");
+    }
 }

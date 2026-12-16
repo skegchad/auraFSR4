@@ -74,6 +74,28 @@ On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Qu
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+**FSR 3.1 and HelixSR FSR 4:** These are separate choices in `F10 → Picture → Upscaler`. FSR 3.1 uses the AMD FidelityFX runtime; FSR 4 loads HelixSR through the FidelityFX API. To enable FSR 4:
+
+1. Download HelixSR from its official [GitHub releases](https://github.com/lonewolf0622/HelixSR/releases) and run its setup on this PC. Let setup build the upscaling network locally; this can require downloading NVIDIA's DLSS DLL for the one-time build, which HelixSR says it deletes afterwards.
+2. Keep HelixSR's generated files on this PC. Next to `vodka.exe`, create `helixsr\` and place `amd_fidelityfx_loader_dx12.dll` and the companion files HelixSR provides there. Do not rename `helixsr.dll` to the loader name; use the actual loader supplied by the HelixSR package. AURA/VODKA does not include or redistribute these files.
+3. In F10 choose **FSR 4**, or set `upscaler = FSR 4` in `settings.ini`. Select `FSR 3.1` to use the standard AMD runtime instead. If the HelixSR loader is missing or fails to initialize, the layer logs a warning and falls back to FSR 3.1.
+
+HelixSR is used only for upscaling; frame generation continues to use its separately selected runtime. Never share or upload HelixSR-generated shaders or network files: setup builds them from vendor software for this PC.
+
+### Resolution and automatic display sizing
+
+The in-game **F10 → Picture → Resolution** setting supports `auto`, `1366x768`, `1600x900`, `1664x936`, and other listed sizes. `auto` detects the primary display and applies the height limit from **Auto resolution max** (720p, 900p, 1080p, 1440p, 2160p, or unlimited), preserving the display's aspect ratio. A manually selected resolution is not capped. Both settings apply after restarting the game. The same options can be set in `settings.ini`:
+
+```ini
+[picture]
+resolution = auto
+resolution_max = 1080p
+upscaler = FSR 4
+upscaler_mode = balanced
+```
+
+For example, on a 4K display this keeps Auto at no more than 1080 pixels high; choose a manual size such as `1600x900` to override Auto.
+
 ### PC Setup
 
 The launcher's **PC Setup** page (opened once on first start) checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.

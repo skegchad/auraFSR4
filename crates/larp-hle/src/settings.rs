@@ -18,9 +18,9 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 //!
-//! An option the title takes only at its start (the output size) is given
-//! at the launch by its environment variable and is in neither the file nor
-//! the menu (`larp_game::settings::Setting::at_launch`).
+//! An option the title takes only at its start (the output size) can be
+//! saved in the file and menu, or overridden at launch by its environment
+//! variable.
 
 mod file;
 mod menu;
@@ -49,6 +49,8 @@ struct Opt {
     /// an option that takes effect at the next start, the last one given to
     /// the title for one that takes effect at once.
     running: Pick,
+    /// Resolved output size for the run (including Auto and its height cap).
+    resolved: Option<f64>,
     /// A change of an option that takes effect at once, waiting for the
     /// manager's next update.
     queued: Option<Pick>,
@@ -63,6 +65,9 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if matches!(self.def.target, Target::OutputSize { .. }) {
+            return self.resolved;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -139,6 +144,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    if s.target == Target::Upscaler {
+        let v = value.trim();
+        let alias = if v.eq_ignore_ascii_case("fsr") || v.eq_ignore_ascii_case("fsr31") || v.eq_ignore_ascii_case("fsr3.1") { Some(2.0) }
+            else if v.eq_ignore_ascii_case("fsr4") { Some(4.0) } else { None };
+        if let Some(value) = alias { return s.choices.iter().position(|c| (c.value - value).abs() < 1e-4).map(Some); }
+    }
     if let Some(i) = s
         .choices
         .iter()
@@ -187,6 +198,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" if s.target == Target::Upscaler => Some(3.0),
+            "4" if s.target == Target::Upscaler => Some(4.0),
+            t if s.target == Target::Upscaler && t.eq_ignore_ascii_case("fsr") => Some(2.0),
+            t if s.target == Target::Upscaler && matches!(t.to_ascii_lowercase().as_str(), "fsr31" | "fsr3.1") => Some(2.0),
+            t if s.target == Target::Upscaler && t.eq_ignore_ascii_case("fsr4") => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -201,7 +216,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::ResolutionCap => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -289,7 +304,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        Target::Field { .. }
+        | Target::OutputSize { .. }
+        | Target::ResolutionCap
+        | Target::DrawScale => {}
     }
 }
 
@@ -313,7 +331,8 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        | Target::OutputSize { .. }
+        | Target::ResolutionCap => String::new(),
     }
 }
 
@@ -322,6 +341,40 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
+}
+
+/// The output the run will use: Auto detects the primary display and obeys
+/// the configured maximum height; an explicit resolution is left unchanged.
+fn requested_output_size(opts: &[Opt]) -> Option<(u32, u32)> {
+    resolve_output_size(opts, larp_game::settings::primary_screen_size())
+}
+
+fn resolve_output_size(opts: &[Opt], display: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let resolution = opts.iter().find(|o| o.def.key == "resolution")?;
+    let requested = resolution
+        .env
+        .as_ref()
+        .map(|(_, value)| *value)
+        .or_else(|| resolution.wanted.map(|i| resolution.def.choices[i].value));
+    if let Some(value) = requested.filter(|value| *value > 0.0) {
+        return Some(size_of(value));
+    }
+
+    let cap = opts
+        .iter()
+        .find(|o| o.def.key == "resolution_max")
+        .map(|o| {
+            o.wanted
+                .map(|i| o.def.choices[i].value as u32)
+                .or_else(|| {
+                    o.def.target.layer_default().and_then(|text| {
+                        o.def.choices.iter().find(|c| c.text == text).map(|c| c.value as u32)
+                    })
+                })
+                .unwrap_or(1080)
+        })
+        .unwrap_or(1080);
+    display.map(|size| larp_game::settings::cap_resolution(size, cap))
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -359,6 +412,7 @@ pub fn load(path: PathBuf) {
             def,
             wanted: None,
             running: None,
+            resolved: None,
             queued: None,
             title: None,
             env: env(def),
@@ -380,19 +434,6 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        if o.def.at_launch() {
-            // Not read from the file; `default` there asks for nothing.
-            if !e.value.eq_ignore_ascii_case("default") {
-                tracing::warn!(
-                    "settings: {} line {}: {} is given at the launch ({}), not in this file; ignored",
-                    path.display(),
-                    e.line,
-                    e.key,
-                    o.def.env.unwrap_or_default()
-                );
-            }
-            continue;
-        }
         match parse(o.def, e.value) {
             Some(pick) => o.wanted = pick,
             None => tracing::warn!(
@@ -405,8 +446,12 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    let output = requested_output_size(&opts).map(|(w, h)| size(w, h));
     for o in &mut opts {
         o.running = o.wanted;
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            o.resolved = output;
+        }
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
@@ -431,7 +476,7 @@ pub fn load(path: PathBuf) {
             format!(
                 "{} of {} options set: {}",
                 set.len(),
-                opts.iter().filter(|o| !o.def.at_launch()).count(),
+                opts.len(),
                 set.join(", ")
             )
         },
@@ -442,12 +487,13 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => match o.written() {
-                Some(v) => format!("{} from settings.ini", o.number(v)),
-                None => "the title's own, its saved setting".to_owned(),
-            },
+        let given = match (&o.env, o.wanted, o.resolved) {
+            (Some((_, v)), _, _) if *v > 0.0 => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (_, Some(i), Some(v)) if o.def.choices[i].value > 0.0 => {
+                format!("{} from settings.ini", o.number(v))
+            }
+            (_, _, Some(v)) => format!("Auto: {} (display / cap)", o.number(v)),
+            (_, _, None) => "automatic display detection unavailable".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -462,13 +508,13 @@ pub fn load(path: PathBuf) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for, with Auto resolved and capped; `None`
+/// where display detection failed. Known from [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.written().map(size_of)
+    o.resolved.map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -860,6 +906,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
+            | Target::ResolutionCap
             | Target::DisplayMode
             | Target::Hdr
             | Target::DrawScale
@@ -896,6 +943,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
+            | Target::ResolutionCap
             | Target::DisplayMode
             | Target::Hdr
             | Target::DrawScale
@@ -1413,6 +1461,24 @@ mod tests {
     }
 
     #[test]
+    fn automatic_resolution_uses_the_display_and_default_or_selected_cap() {
+        let resolution = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let cap = SETTINGS.iter().find(|s| s.key == "resolution_max").unwrap();
+        let auto = resolution.choices.iter().position(|c| c.text == "auto").unwrap();
+        let cap_1080 = cap.choices.iter().position(|c| c.text == "1080p").unwrap();
+        let make_opts = |resolution_wanted, cap_wanted| {
+            vec![
+                Opt { def: resolution, wanted: resolution_wanted, running: resolution_wanted, resolved: None, queued: None, title: None, env: None },
+                Opt { def: cap, wanted: cap_wanted, running: cap_wanted, resolved: None, queued: None, title: None, env: None },
+            ]
+        };
+
+        assert_eq!(resolve_output_size(&make_opts(Some(auto), None), Some((3840, 2160))), Some((1920, 1080)));
+        assert_eq!(resolve_output_size(&make_opts(Some(auto), Some(cap_1080)), Some((3840, 2160))), Some((1920, 1080)));
+        assert_eq!(resolve_output_size(&make_opts(None, None), Some((1600, 900))), Some((1600, 900)));
+    }
+
+    #[test]
     fn an_unlisted_size_without_the_patches_falls_back_to_the_listed_one_inside() {
         assert_eq!(listed_within(2560, 1600), (2560, 1440));
         assert_eq!(listed_within(3840, 2400), (3840, 2160));
@@ -1432,7 +1498,7 @@ mod tests {
         *state() = Some(State {
             path: path.clone(),
             file: file::File::parse(contents),
-            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            opts: vec![Opt { def, wanted: off, running: off, resolved: None, queued: None, title: None, env: None }],
             menu: menu::Menu::default(),
             manager: None,
             live: false,
@@ -1463,5 +1529,18 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fsr_31_and_helix_fsr4_are_separate_settings_with_legacy_aliases() {
+        let def = SETTINGS.iter().find(|setting| setting.key == "upscaler").unwrap();
+        for alias in ["fsr", "fsr31", "fsr3.1", "2"] {
+            let ix = parse(def, alias).unwrap().unwrap();
+            assert_eq!(def.choices[ix].value, 2.0);
+        }
+        for alias in ["fsr4", "4"] {
+            let ix = parse(def, alias).unwrap().unwrap();
+            assert_eq!(def.choices[ix].value, 4.0);
+        }
     }
 }

@@ -68,6 +68,7 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
+pub const FSR4: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -84,7 +85,8 @@ const UPSCALER_SHIFT: u32 = 32;
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 
 /// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+static HELIX_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -106,6 +108,7 @@ fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(),
+        FSR4 => !HELIX_FAILED.load(Relaxed) && crate::fsr::ready_for(crate::ffx::Library::Helix),
         XESS => crate::xess::ready(),
         _ => true,
     }
@@ -115,6 +118,7 @@ fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
         FSR => "FSR",
+        FSR4 => "FSR 4 (HelixSR)",
         XESS => "XeSS",
         _ => "the title's own",
     }
@@ -131,6 +135,7 @@ fn upscaler_of(taken: u64) -> u32 {
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        FSR4 if !ready(FSR4) && ready(FSR) => { static WARNED: OnceLock<()> = OnceLock::new(); WARNED.get_or_init(|| tracing::warn!("upscaler: HelixSR FSR 4 unavailable; falling back to FSR 3.1")); FSR },
         u if ready(u) => u,
         _ => OWN,
     }
@@ -193,7 +198,7 @@ fn native_fallback(taken: u64) -> bool {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS | FSR4)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -243,7 +248,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | XESS | FSR4) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
     }
@@ -257,6 +262,7 @@ pub fn status() -> String {
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push("DLSS answers.".to_owned()),
             FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
+            FSR4 => said.push(crate::fsr::version_for(crate::ffx::Library::Helix).map_or("HelixSR FSR 4 answers.".to_owned(), |v| format!("HelixSR {v} answers."))),
             XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
             _ => {}
         },
@@ -1088,14 +1094,23 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
-    let upscaler = match upscaler_of(taken()) {
+    let mut upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     let (fsr, xess, code) = match upscaler {
-        FSR => {
-            let (fsr, code) = crate::fsr::create(desc);
-            (Some(fsr), None, code)
+        FSR | FSR4 => {
+            let library = if upscaler == FSR4 { crate::ffx::Library::Helix } else { crate::ffx::Library::Amd };
+            let (fsr, mut code) = crate::fsr::create_for(library, desc);
+            if code != FFX_OK && upscaler == FSR4 && crate::fsr::ready() {
+                HELIX_FAILED.store(true, Relaxed);
+                upscaler = FSR;
+                TAKEN.store(u64::from(ASKED_SCALE.load(Relaxed)) | (u64::from(FSR) << UPSCALER_SHIFT), Relaxed);
+                tracing::warn!(result = code, "upscaler: HelixSR refused its context; falling back to FSR 3.1");
+                let (fallback, fallback_code) = crate::fsr::create(desc);
+                code = fallback_code;
+                (Some(fallback), None, code)
+            } else { (Some(fsr), None, code) }
         }
         XESS => {
             let (xess, code) = crate::xess::create(desc);

@@ -137,14 +137,14 @@ fn mod_dirs() -> Vec<PathBuf> {
 /// Starts the built-in VI-Ultrawide ([`larp_ultrawide`]) when
 /// `LARP_ULTRAWIDE=1`, its options in `ultrawide\uw-options.ini` beside the
 /// executable; or, for a Resolution the title does not list
-/// ([`unlisted_resolution`], 16:10), only its resolution, aspect and UI
-/// patches at that size, whatever the toggle says: the ini is not used
-/// then, and the back-buffer block, heaps and page pool stay this layer's
-/// (`hooks` capacities and `backbuffer_budget`, sized from that output).
+/// ([`unlisted_resolution`]), only its resolution, aspect and UI patches
+/// at that size, whatever the toggle says: the ini is not used then, and
+/// the back-buffer block, heaps and page pool stay this layer's (`hooks`
+/// capacities and `backbuffer_budget`, sized from that output).
 /// `game_dir` is the title's folder (its version check).
-pub fn start_ultrawide(game_dir: Option<&Path>) {
+pub fn start_ultrawide(game_dir: Option<&Path>, settings_resolution: Option<(u32, u32)>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
+    let custom = unlisted_resolution(settings_resolution);
     if !toggled && custom.is_none() {
         return;
     }
@@ -173,14 +173,100 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     }
 }
 
-/// The Resolution option's size (`LARP_RESOLUTION`) when the title's own
-/// mode list does not have it (the 16:10 sizes): those need
-/// [`larp_ultrawide`]'s any-resolution patches, which this then starts
-/// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("LARP_RESOLUTION").ok()?;
-    let (w, h) = larp_game::settings::output_choice(&text)?;
+/// The output size from `LARP_RESOLUTION` or settings.ini when the title's
+/// own mode list does not have it; those need `larp_ultrawide`'s
+/// any-resolution patches, which this starts with that size whatever the
+/// Ultrawide toggle says.
+fn unlisted_resolution(settings_resolution: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (w, h) = settings_resolution?;
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
+}
+
+/// The saved Resolution choice for the title, read before mods start so
+/// unlisted sizes can enable any-resolution patches before the title maps.
+pub fn settings_resolution(exe: &Path) -> Option<(u32, u32)> {
+    let dir = exe.parent()?;
+    let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok()?;
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let config = larp_core::Config::load().ok()?;
+    let path = settings_ini_path(&config.data_dir, title.id);
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let (file_resolution, max_height) = resolution_settings(&text);
+    let requested = match std::env::var("LARP_RESOLUTION") {
+        Ok(value) if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("default") => None,
+        Ok(value) => larp_game::settings::output_choice(&value).or(file_resolution),
+        Err(_) => file_resolution,
+    };
+    requested.or_else(|| {
+        larp_game::settings::primary_screen_size()
+            .map(|size| larp_game::settings::cap_resolution(size, max_height))
+    })
+}
+
+fn settings_ini_path(data_dir: &Path, title_id: u32) -> PathBuf {
+    data_dir
+        .join(format!("{title_id:08X}"))
+        .join("settings.ini")
+}
+
+fn resolution_settings(text: &str) -> (Option<(u32, u32)>, u32) {
+    let mut resolution = None;
+    let mut max_height = 1080;
+    for line in text.lines() {
+        let line = line.split([';', '#']).next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "resolution" => {
+                if value.eq_ignore_ascii_case("default") || value.eq_ignore_ascii_case("auto") {
+                    resolution = None;
+                } else if let Some(size) = larp_game::settings::output_choice(value) {
+                    resolution = Some(size);
+                }
+            }
+            "resolution_max" => {
+                if value.eq_ignore_ascii_case("default") {
+                    max_height = 1080;
+                } else if let Some(setting) = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|setting| setting.key == "resolution_max")
+                    && let Some(choice) = setting.choices.iter().find(|choice| choice.text.eq_ignore_ascii_case(value))
+                {
+                    max_height = choice.value as u32;
+                }
+            }
+            _ => {}
+        }
+    }
+    (resolution, max_height)
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    #[test]
+    fn resolution_choices_from_settings_ini_start_any_resolution_support() {
+        assert_eq!(
+            resolution_settings("[picture]\nresolution = 1366x768 ; display\n").0,
+            Some((1366, 768))
+        );
+        assert_eq!(
+            resolution_settings("[picture]\nresolution = 1600x900\n").0,
+            Some((1600, 900))
+        );
+        assert_eq!(
+            resolution_settings("[picture]\nresolution = 1600x900\nresolution = default\n").0,
+            None
+        );
+        assert_eq!(
+            resolution_settings("[picture]\nresolution = auto\nresolution_max = 720p\n"),
+            (None, 720)
+        );
+        assert_eq!(settings_ini_path(Path::new("data"), 0x7952_987A), PathBuf::from("data/7952987A/settings.ini"));
+    }
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
