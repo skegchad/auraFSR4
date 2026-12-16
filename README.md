@@ -1,8 +1,8 @@
-# VODKA
+# AURA FSR4
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
-VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
+AURA FSR4 is AURA updated to the 1.1.1 engine, based on the Vodka fork of `larp`, an Xbox Series compatibility layer. This community build keeps AURA's NVIDIA GTX 16 / DXR 1.0 focus and adds separate FSR 3.1 and HelixSR FSR 4 options plus automatic and additional output resolutions. It runs the title from a copy you supply.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
@@ -77,7 +77,7 @@ FSR is also available for both upscaler and frame generator (`frame_generator = 
 **FSR 3.1 and HelixSR FSR 4:** These are separate choices in `F10 → Picture → Upscaler`. FSR 3.1 uses the AMD FidelityFX runtime; FSR 4 loads HelixSR through the FidelityFX API. To enable FSR 4:
 
 1. Download HelixSR from its official [GitHub releases](https://github.com/lonewolf0622/HelixSR/releases) and run its setup on this PC. Let setup build the upscaling network locally; this can require downloading NVIDIA's DLSS DLL for the one-time build, which HelixSR says it deletes afterwards.
-2. Keep HelixSR's generated files on this PC. Next to `vodka.exe`, create `helixsr\` and place `amd_fidelityfx_loader_dx12.dll` and the companion files HelixSR provides there. Do not rename `helixsr.dll` to the loader name; use the actual loader supplied by the HelixSR package. AURA/VODKA does not include or redistribute these files.
+2. Keep HelixSR's generated files on this PC. In the AURA package, create `engine\helixsr\` beside `engine\aura.exe` and place `amd_fidelityfx_loader_dx12.dll` and the companion files HelixSR provides there. Do not rename `helixsr.dll` to the loader name; use the actual loader supplied by the HelixSR package. AURA does not include or redistribute these files.
 3. In F10 choose **FSR 4**, or set `upscaler = FSR 4` in `settings.ini`. Select `FSR 3.1` to use the standard AMD runtime instead. If the HelixSR loader is missing or fails to initialize, the layer logs a warning and falls back to FSR 3.1.
 
 HelixSR is used only for upscaling; frame generation continues to use its separately selected runtime. Never share or upload HelixSR-generated shaders or network files: setup builds them from vendor software for this PC.
