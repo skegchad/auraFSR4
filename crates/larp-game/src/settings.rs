@@ -37,7 +37,7 @@ pub enum Target {
     /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
     FrameWarp,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS, 2 FSR 3.1, 3 XeSS, 4 HelixSR FSR 4.
     Upscaler,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
@@ -62,8 +62,12 @@ pub enum Target {
     ScreenEffect(ScreenEffect),
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
-    /// [`size`]'s.
+    /// [`size`]'s; zero means detect the primary display and apply the
+    /// configured height cap.
     OutputSize { width_at: usize, height_at: usize },
+    /// The height limit used by automatic output resolution; a choice of
+    /// zero means no limit.
+    ResolutionCap,
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
@@ -84,7 +88,9 @@ impl Target {
     /// title's value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
+            Target::Field { .. } => None,
+            Target::OutputSize { .. } => Some("auto"),
+            Target::ResolutionCap => Some("1080p"),
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
@@ -120,6 +126,7 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
+            | Target::ResolutionCap
             | Target::DisplayMode
             | Target::Hdr
             | Target::CrowdDensity
@@ -205,7 +212,47 @@ pub fn output_choice(text: &str) -> Option<(u32, u32)> {
     def.choices
         .iter()
         .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+        .filter(|c| c.value > 0.0)
         .map(|c| size_of(c.value))
+}
+
+/// Primary display resolution in physical pixels, within the any-resolution
+/// patcher's accepted range. The thread is made per-monitor DPI aware while
+/// querying so Windows does not return scaled logical pixels.
+#[cfg(windows)]
+pub fn primary_screen_size() -> Option<(u32, u32)> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR_AWARE_V2: isize = -4;
+    // SAFETY: documented user32 queries; the previous thread context is restored.
+    let (w, h) = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2);
+        let size = (GetSystemMetrics(0), GetSystemMetrics(1));
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        size
+    };
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w as u32, h as u32))
+}
+
+#[cfg(not(windows))]
+pub fn primary_screen_size() -> Option<(u32, u32)> {
+    None
+}
+
+/// Shrinks an output to `max_height`, preserving its aspect ratio. A zero
+/// limit leaves the detected output at its native size.
+pub fn cap_resolution((width, height): (u32, u32), max_height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_height == 0 || height <= max_height {
+        return (width, height);
+    }
+    let scaled_width = (u64::from(width) * u64::from(max_height) + u64::from(height) / 2)
+        / u64::from(height);
+    ((scaled_width.max(2) as u32) & !1, max_height)
 }
 
 /// When a changed value reaches the game.
@@ -228,8 +275,8 @@ pub enum When {
     /// effect at once.
     Reset,
     /// At the next start, for the reason given: the field's only reader
-    /// runs once. An option declared so is given at the launch alone
-    /// ([`Setting::at_launch`]).
+    /// runs once. The selected value is saved in settings.ini and may be
+    /// overridden by the option's environment variable.
     Start(&'static str),
 }
 
@@ -252,8 +299,8 @@ pub struct Choice {
     pub value: f64,
 }
 
-/// One option: of the file and the menu, or given at the launch alone
-/// ([`Setting::at_launch`]).
+/// One option: of the file and the menu, optionally overridden by an
+/// environment variable.
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
     /// The file's key (ours, not the title's); the option's name in the log.
@@ -287,15 +334,6 @@ impl Setting {
         false
     }
 }
-
-/// An option given at the launch alone has a variable to be given by.
-const _: () = {
-    let mut i = 0;
-    while i < SETTINGS.len() {
-        assert!(!SETTINGS[i].at_launch() || SETTINGS[i].env.is_some());
-        i += 1;
-    }
-};
 
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
@@ -348,8 +386,7 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// Every option: those of the file and the menu in their order there, and
-/// the one given at the launch alone. Left out of the
+/// Every option: those of the file and the menu in their order there. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
@@ -366,12 +403,12 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size. The 16:10 sizes are not in
-        // that list: `apps/larp` starts `larp-ultrawide`'s any-resolution
-        // patches for them, which put the size in the list and give the
-        // camera, the UI and the render pools its aspect.
+        // buffers again for a changed size. Sizes not in that list use
+        // `larp-ultrawide`'s any-resolution patches, which put the size in
+        // the list and give the camera, UI and render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("auto", 0.0),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("2560x1600", size(2560, 1600)),
@@ -380,11 +417,30 @@ pub const SETTINGS: &[Setting] = &[
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x900", size(1600, 900)),
+            c("1366x768", size(1366, 768)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        key: "resolution_max",
+        page: Page::Picture,
+        label: "Auto resolution max",
+        about: "Maximum height for Auto resolution. Keeps the display's aspect ratio; manual resolution choices are unaffected.",
+        target: Target::ResolutionCap,
+        choices: &[
+            c("720p", 720.0),
+            c("900p", 900.0),
+            c("1080p", 1080.0),
+            c("1440p", 1440.0),
+            c("2160p", 2160.0),
+            c("unlimited", 0.0),
+        ],
+        when: When::Start("the title creates its window and back buffers at startup"),
+        env: None,
     },
     Setting {
         key: "display_mode",
@@ -423,9 +479,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.",
+        about: "Choose NVIDIA DLSS, AMD FSR 3.1, HelixSR FSR 4 (install its files in helixsr\\ beside the executable), Intel XeSS, or the title's own upscaler (off). HelixSR falls back to FSR 3.1 if unavailable.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("FSR 3.1", 2.0), c("xess", 3.0), c("FSR 4", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -830,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn resolution_offers_the_titles_sizes_and_16_10_ones() {
+    fn resolution_offers_the_titles_sizes_and_additional_common_sizes() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         let sizes: Vec<(u32, u32)> = def.choices.iter().map(|c| size_of(c.value)).collect();
         for (w, h) in TITLE_SIZES {
@@ -838,21 +894,28 @@ mod tests {
             assert!(title_lists(w, h));
         }
         for c in def.choices {
+            if c.value == 0.0 {
+                assert_eq!(c.text, "auto");
+                continue;
+            }
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Every size the title does not list is 16:10, inside
-            // larp-ultrawide's range (640-7680 x 360-4320).
+            // Unlisted sizes are inside larp-ultrawide's range
+            // (640-7680 x 360-4320); 16:10 and common 16:9 sizes are offered.
             if !title_lists(w, h) {
-                assert_eq!(w * 10, h * 16, "{w}x{h}");
+                assert!(w * 10 == h * 16 || matches!((w, h), (1600, 900) | (1366, 768)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
+        assert_eq!(output_choice("1600x900"), Some((1600, 900)));
+        assert_eq!(output_choice("1366x768"), Some((1366, 768)));
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
         assert_eq!(ui_plane(3840, 2400), (3840, 2400));
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
+        assert_eq!(output_choice("auto"), None);
         assert!(!title_lists(2560, 1600));
         assert_eq!(output_choice("3440x1440"), None);
     }
@@ -867,6 +930,14 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn auto_resolution_cap_preserves_aspect_and_never_upscales() {
+        assert_eq!(cap_resolution((3840, 2160), 1080), (1920, 1080));
+        assert_eq!(cap_resolution((2560, 1600), 1080), (1728, 1080));
+        assert_eq!(cap_resolution((1366, 768), 1080), (1366, 768));
+        assert_eq!(cap_resolution((3840, 2160), 0), (3840, 2160));
     }
 
     #[test]
@@ -889,7 +960,6 @@ mod tests {
             assert_eq!(s.choices, SWITCH, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
-            assert!(!s.at_launch(), "{key}");
             assert!(matches!(s.when, When::Start(_)), "{key}");
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");

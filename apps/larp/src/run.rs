@@ -396,6 +396,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
         (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+        (dlss::FSR4, "FSR 4 (HelixSR)", larp_hle::fsr::prepare_for(larp_hle::ffx::Library::Helix)),
     ] {
         match prepared {
             Ok(line) => {
@@ -410,7 +411,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     }
     if !ready {
         crate::hooks::upscaler_fallback(image.base(), &mode);
-        not_used("none of DLSS, FSR and XeSS is there");
+        not_used("none of DLSS, FSR 3.1, HelixSR FSR 4 and XeSS is there");
         return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not

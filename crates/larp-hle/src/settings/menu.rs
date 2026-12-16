@@ -232,11 +232,10 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-/// The options of settings page `page`, by index into the state's: not one given
-/// at the launch alone.
+/// The options of settings page `page`, by index into the state's options.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.ini_only())
         .collect()
 }
 
@@ -1159,5 +1158,40 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn resolution_is_listed_on_the_picture_page() {
+        let state = State {
+            path: std::env::temp_dir().join("settings-menu-test.ini"),
+            file: file::File::parse(""),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    resolved: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let resolution = larp_game::settings::SETTINGS
+            .iter()
+            .position(|setting| setting.key == "resolution")
+            .unwrap();
+        let resolution_max = larp_game::settings::SETTINGS
+            .iter()
+            .position(|setting| setting.key == "resolution_max")
+            .unwrap();
+
+        assert!(on_page(&state, 0).contains(&resolution));
+        assert!(on_page(&state, 0).contains(&resolution_max));
     }
 }

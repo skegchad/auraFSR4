@@ -99,36 +99,43 @@ const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 
 /// The runtime's answer, at the first ask.
-static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
+static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
+fn ix(library: ffx::Library) -> usize { if library == ffx::Library::Amd { 0 } else { 1 } }
 
 /// Makes the runtime ready ([`crate::ffx::prepare`]) and checks that it
 /// offers an upscaler on the host device. Ok: the line to print; Err: why
 /// FSR is not used.
 pub fn prepare() -> Result<String, String> {
-    PREPARED
-        .get_or_init(|| {
-            let line = ffx::prepare()?;
-            if ffx::versions(ffx::CREATE_UPSCALE).is_empty() {
+    prepare_for(ffx::Library::Amd)
+}
+
+pub fn prepare_for(library: ffx::Library) -> Result<String, String> {
+    PREPARED[ix(library)].get_or_init(|| {
+            let line = if library == ffx::Library::Amd { ffx::prepare()? } else { ffx::prepare_helix()? };
+            if ffx::versions_for(library, ffx::CREATE_UPSCALE).is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
             }
             Ok(line)
-        })
-        .clone()
+        }).clone()
 }
 
 /// FSR can answer: [`prepare`] found the runtime and an upscaler.
 pub fn ready() -> bool {
-    PREPARED.get().is_some_and(Result::is_ok)
+    ready_for(ffx::Library::Amd)
 }
+pub fn ready_for(library: ffx::Library) -> bool { PREPARED[ix(library)].get().is_some_and(Result::is_ok) }
 
 /// The version the last context made runs, as the runtime names it.
-static RUNNING: Mutex<Option<String>> = Mutex::new(None);
+static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// The FSR version that answers: the one the last context made runs, else
 /// the newest the runtime offers (the one it picks).
 pub fn version() -> Option<String> {
-    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    version_for(ffx::Library::Amd)
+}
+pub fn version_for(library: ffx::Library) -> Option<String> {
+    let running = RUNNING[ix(library)].lock().unwrap_or_else(|e| e.into_inner()).clone();
+    running.or_else(|| if ready_for(library) { ffx::versions_for(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -138,6 +145,7 @@ pub fn version() -> Option<String> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    library: ffx::Library,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -147,7 +155,7 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = ffx::api() else { return };
+        let Some(api) = ffx::api_for(self.library) else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
         let result = unsafe { (api.destroy)(context, std::ptr::null()) };
@@ -216,7 +224,9 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// place of its console's, and a message callback of ours (the title gives
 /// none). Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
-pub(crate) fn create(desc: *const u8) -> (Context, u32) {
+pub(crate) fn create(desc: *const u8) -> (Context, u32) { create_for(ffx::Library::Amd, desc) }
+
+pub(crate) fn create_for(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
@@ -229,7 +239,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         );
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
-    let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    let Some(api) = ffx::api_for(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
@@ -260,7 +270,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    let running = ffx::provider(&mut context);
+    let running = ffx::provider_for(library, &mut context);
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
@@ -269,8 +279,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    *RUNNING[ix(library)].lock().unwrap_or_else(|e| e.into_inner()) = running;
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context), library })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -280,7 +290,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
 /// [`crate::dlss::query`] to answer.
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     let runtime = ctx.runtime.as_ref()?;
-    let api = ffx::api()?;
+    let api = ffx::api_for(runtime.library)?;
     // SAFETY: the title's description, its header first.
     let kind = unsafe { desc.cast::<Header>().read_unaligned() }.kind;
     let size = match kind {
@@ -336,11 +346,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
-    let Some(api) = ffx::api() else { return ffx::ERROR };
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
+    let Some(api) = ffx::api_for(runtime.library) else { return ffx::ERROR };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
