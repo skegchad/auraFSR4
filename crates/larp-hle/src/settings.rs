@@ -1380,7 +1380,7 @@ mod tests {
         for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
             let i = def.choices.iter().position(|choice| choice.text == "off").unwrap();
-            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None };
+            let opt = Opt { def, wanted: Some(i), running: Some(i), resolved: None, queued: None, title: None, env: None };
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }

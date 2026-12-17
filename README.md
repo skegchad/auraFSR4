@@ -2,7 +2,7 @@
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
-AURA FSR4 is AURA updated to the 1.1.1 engine, based on the Vodka fork of `larp`, an Xbox Series compatibility layer. This community build keeps AURA's NVIDIA GTX 16 / DXR 1.0 focus and adds separate FSR 3.1 and HelixSR FSR 4 options plus automatic and additional output resolutions. It runs the title from a copy you supply.
+AURA FSR4 is AURA updated to the 1.1.2 engine, based on the Vodka fork of `larp`, an Xbox Series compatibility layer. This community build keeps AURA's NVIDIA GTX 16 / DXR 1.0 focus and adds separate FSR 3.1 and HelixSR FSR 4 options plus automatic and additional output resolutions. It runs the title from a copy you supply.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 

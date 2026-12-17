@@ -3061,7 +3061,9 @@ mod backbuffer_budget_tests {
             .unwrap();
         for c in def.choices {
             let (w, h) = larp_game::settings::size_of(c.value);
-            if !larp_game::settings::title_lists(w, h) {
+            // `auto` is a sentinel resolved from the active display, not a
+            // concrete output size to compare with the ultrawide UI plane.
+            if c.value != 0.0 && !larp_game::settings::title_lists(w, h) {
                 assert_eq!(
                     larp_game::settings::ui_plane(w, h),
                     larp_ultrawide::ui_size((w, h)),
